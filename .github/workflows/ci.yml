@@ -396,7 +396,7 @@ jobs:
       github.event_name == 'pull_request' &&
       needs.detect-changes.outputs.run_deepseek_serving_tests == 'true'
     runs-on: [self-hosted, linux, npu, a3]
-    # One task-submit worst case: --timeout 3600 queue + --max-time 1800 run,
+    # One task-submit worst case: --timeout 3600 queue + --max-time 2520 run,
     # plus setup/build headroom.
     timeout-minutes: 120
     env:

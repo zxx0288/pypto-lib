@@ -164,8 +164,10 @@ runs:
         run_cmd="$run_cmd SIMPLER_SCHEDULER_TIMEOUT_MS=$SIMPLER_SCHEDULER_TIMEOUT_MS"
         run_cmd="$run_cmd SERVING_WORKER_STEP_TIMEOUT=$SERVING_WORKER_STEP_TIMEOUT"
         run_cmd="$run_cmd python -m pytest $pytest_target -q -s"
+        # Allow the K=1 test its 2400s end-to-end deadline, plus 90s for
+        # server teardown and 30s for pytest startup and failure logs.
         task-submit --device auto --device-num 8 --ignore-whitelist \
-          --timeout 3600 --max-time 1800 \
+          --timeout 3600 --max-time 2520 \
           --run "$run_cmd"
 
     - name: Run pypto-serving DSpark accuracy test
