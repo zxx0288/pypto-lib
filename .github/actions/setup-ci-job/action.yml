@@ -368,9 +368,8 @@ runs:
         # (GnuTLS recv error / early EOF), and there is no pypto gitcode mirror.
         # Tighten git's stall detection so a dead transfer aborts fast instead of
         # hanging until EOF; the cache-miss clone below also retries with backoff.
-        git config --global http.postBuffer 1048576000
-        git config --global http.lowSpeedLimit 1000
-        git config --global http.lowSpeedTime 60
+        # Concurrent runners share a home directory. Keep transfer settings on each Git invocation.
+        git_http=(-c http.postBuffer=1048576000 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60)
         # Retry any git command up to 4 times with backoff (transient TLS drops).
         retry() {
           local attempt=0
@@ -389,18 +388,18 @@ runs:
           echo "Cache miss — cloning pypto"
           mkdir -p "$(dirname "$PYPTO_SRC")"
           # rm before each attempt so a retried clone never hits a partial dir.
-          clone_pypto() { rm -rf "$PYPTO_SRC"; git clone --depth=1 https://github.com/hw-native-sys/pypto.git "$PYPTO_SRC"; }
+          clone_pypto() { rm -rf "$PYPTO_SRC"; git "${git_http[@]}" clone --depth=1 https://github.com/hw-native-sys/pypto.git "$PYPTO_SRC"; }
           retry clone_pypto || exit 1
         fi
         # pypto-ref is a full commit sha (via this step's env), fetched directly
         # so cache hit and cache miss land on the same revision; an empty value
         # follows origin's default branch (HEAD). Still --depth=1: a pin needs
         # one commit, not the history behind it.
-        retry git -C "$PYPTO_SRC" fetch --depth=1 origin "${PYPTO_REF:-HEAD}" || exit 1
+        retry git "${git_http[@]}" -C "$PYPTO_SRC" fetch --depth=1 origin "${PYPTO_REF:-HEAD}" || exit 1
         git -C "$PYPTO_SRC" reset --hard FETCH_HEAD
         git -C "$PYPTO_SRC" clean -ffdx
         git -C "$PYPTO_SRC" submodule foreach --recursive 'git reset --hard && git clean -ffdx' || true
-        retry git -C "$PYPTO_SRC" submodule update --init --recursive --depth=1 || exit 1
+        retry git "${git_http[@]}" -C "$PYPTO_SRC" submodule update --init --recursive --depth=1 || exit 1
         echo "pypto at $(git -C "$PYPTO_SRC" rev-parse HEAD)"
         rm -rf "$PYPTO_SRC/build" "$PYPTO_SRC/_skbuild" "$PYPTO_SRC/runtime/build"
         # PTOAS ships one wheel per arch, with a matching PTOAS_SHA256_<ARCH> in
