@@ -1,0 +1,49 @@
+--- a/vllm_ascend/patch/platform/patch_private_circle_pool.py
++++ b/vllm_ascend/patch/platform/patch_private_circle_pool.py
+@@ -148,6 +148,19 @@
+ _original_get_computed_blocks = KVCacheManager.get_computed_blocks
+
+
++def _prepare_private_circle_prefill(coordinator, request):
++    """Use Mooncake's P length before computing the local prefix bound."""
++    params = request.kv_transfer_params
++    if (not params or not params.get("do_remote_decode")
++            or params.get("do_remote_prefill") or params.get("_p_side_truncated")):
++        return
++    for connector in coordinator.private_circle_connectors:
++        scheduler = getattr(connector, "connector_scheduler", None)
++        if getattr(scheduler, "need_truncate", False):
++            scheduler._truncate_request_for_prefill(request)
++            return
++
++
+ @wraps(_original_get_computed_blocks)
+ def _patched_get_computed_blocks(self: KVCacheManager, request: Request):
+     """Scheduler-level bounded replay: report an aligned rollback start.
+@@ -161,6 +174,16 @@
+     hold the warm-up window, so the ring is rebuilt from scratch instead).
+     """
+     was_uncomputed = int(request.num_computed_tokens) == 0
++    if (was_uncomputed and envs.VLLM_ASCEND_ENABLE_PRIVATE_CIRCLE_POOL
++            and getattr(self.coordinator, "private_circle_scheduler_replay", False)
++            and getattr(self.coordinator, "private_circle_pool", None) is not None):
++        # A deferred admission can lose its hit to eviction before the retry.
++        # Never mask new KV rows using the previous lookup's sharing metadata.
++        request.private_circle_original_hit_length = None
++        request.private_circle_effective_start = None
++        request.private_circle_hit_blocks = None
++        request.private_circle_hit_length = None
++        _prepare_private_circle_prefill(self.coordinator, request)
+     result = _original_get_computed_blocks(self, request)
+     if was_uncomputed:
+         private_pool = None
+@@ -871,6 +894,9 @@
+         is_consumer = imports_private_circle_from_peer(kv_transfer_config)
+         coordinator.private_circle_scheduler_replay = not is_consumer
+         if coordinator.private_circle_scheduler_replay:
++            coordinator.private_circle_connectors = tuple(
++                getattr(self.connector, "_connectors", (self.connector,))
++            )
+             alignment = int(
+                 getattr(coordinator, "scheduler_block_size", 0)
+                 or getattr(coordinator, "lcm_block_size", 0)

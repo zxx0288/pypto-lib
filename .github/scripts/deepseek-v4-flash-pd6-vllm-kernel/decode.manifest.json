@@ -1,0 +1,59 @@
+{
+  "ascend": "0.19.1rc2.dev2054+gc2d7f6d0a.d20261205",
+  "binding": "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so",
+  "core": {
+    "config/vllm.py": "66e82e95c5cdbb88715e25feb65f4cc2be83cd67bff5b5f703d52dea43a0815e",
+    "v1/core/sched/output.py": "51643386fab3a56b7747aa784ad657833966ebe823acee1f37222e33c1e5696a",
+    "v1/core/sched/scheduler.py": "c67bda2886b52865ddafabaae7d797c359e930752f374421a33e537d94a5f45a",
+    "v1/outputs.py": "9860c23e2afab49933735ea14073e4f81a1732e4f8256b197cee5b19020345ac",
+    "v1/worker/gpu/block_table.py": "14aa78fd3cfabba6309f5c503dbfb723f6e9c55f9c09d69936019c3f2b00f4de"
+  },
+  "plugin": {
+    "_build_info.py": "400710a4a11d4920f95a73ac0af41a5e2f70bb2c5369c545c02cd4c48d209755",
+    "core/deepseek_v41.py": "762cd12483e90a0640366dfc748fe08fea044232ff8f648c8297640201c15ea8",
+    "models/deepseek_v41/indexer.py": "6b35b9188734b924dc3a5b80fe9eaa10e4259fe8ee3d1c30d6d0f80e1e6ab69d",
+    "patch/platform/patch_private_circle_pool.py": "a215dd99a49d1ee50ec7886f04a7f87130a31235672d9f00ead0ad4185bdd523",
+    "speculative_mode.py": "46c672e2ebdb54c33fdf401a4333f4c5fd2e46791bccf0ecc5be429d2448b9ad",
+    "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so": "c18a6d20527329df9e1dfed0287051caafeb52a69ff9b75c656bae0a7ae8e63a",
+    "worker/model_runner_v1.py": "813caf4e08e8b1e512cfd57fa3b1ed44638941f37d8261750eae2209e231e35e",
+    "worker/v2/block_table.py": "e146d03b6ee17b55adc44738f62f190dd07572b6abde2913d1840be578a30d99",
+    "worker/v2/model_runner.py": "15e97c9aedb76a122cbf0df174a10bf09ec58a9f5004ce134e460850ee80e83d",
+    "worker/worker.py": "8e8c76df9eda05a21c76515ddf3bc45f278412ab794116975408ae55012010d4"
+  },
+  "prefix_pins": {
+    "PLUGIN": {
+      "core/circular_buffer.py": "caf629b4cc87f2bfa9f8b2849df936c85ef53b67d3c6aafe3f79c91fa716d7f7",
+      "core/deepseek_v41.py": "762cd12483e90a0640366dfc748fe08fea044232ff8f648c8297640201c15ea8",
+      "core/private_circle_pool.py": "762a02baf48609df0b579bce93eca55721f04da73d7ea44bd8a6950fa4b44fbb",
+      "distributed/kv_transfer/ascend_multi_connector.py": "7a23bd40143f8a57c810c1d55671ebdb99ee886952ba0670e5fb35a35de95c97",
+      "distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py": "047252320200c10c2d379028ffad3b5f52891aa65def8f248cfae5390f67f882",
+      "distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py": "a8ef3b69078c854df52bdd0bc6ecb6197371cdd2d7a7082d16f7611d0e102fb0",
+      "patch/platform/patch_kv_cache_coordinator.py": "0e452a534bb2c39159b01125ee8d6f3a5bf32ff89feca03bd0a1054e5da44b82",
+      "patch/platform/patch_kv_cache_utils.py": "a463ac741eea083e2b9eaa43aff9db30dab47908598bab069d3a74279c1ea94f",
+      "patch/platform/patch_private_circle_pool.py": "a215dd99a49d1ee50ec7886f04a7f87130a31235672d9f00ead0ad4185bdd523",
+      "platform.py": "62b5ec5b3fa2a8141baaabcc4ec73500fd7d571bf1807ac7d99e24044705cd89"
+    },
+    "VLLM": {
+      "config/scheduler.py": "3cf5d41a5d662ab0eada6f3128e2538abc0a250d6aef82acab7df7dd84e498bc",
+      "distributed/kv_transfer/kv_connector/utils.py": "186f93796bf7572f015ddb1ec2c025dc8f166349d4137bdeecea19b787ab77e3",
+      "distributed/kv_transfer/kv_connector/v1/multi_connector.py": "32194ed05223ee482c7f0f5a9bf6786eb7e4f76eb714d11fa33dbce38935b462",
+      "engine/arg_utils.py": "165f9ec6e3b067bb7e6c72d68adedde7fa4d5ed7932fa7568064b9d9086e6830",
+      "v1/core/block_pool.py": "51cad2fd425128a0ff433ca4685acfc022e40659153ea5d7180fc586e1eebb6c",
+      "v1/core/kv_cache_coordinator.py": "cf1a92db18d079403d8d4c8c9e5b0b615d2a116e3e8ffb5ffb39352a01c04b29",
+      "v1/core/kv_cache_manager.py": "70f7f608c0963af155540630a5633483e5c19c0c0280dfd621760d5db2a419a6",
+      "v1/core/kv_cache_utils.py": "0ab5385925f660395612e3f69030cad3b18c2e0bd6fb61d3ff43072a6cefb74f",
+      "v1/core/sched/async_scheduler.py": "e586a0ef3c6778be56a93e7f9bb712d4de9de6e7d7fe7e3e1d51dae83ecfc508",
+      "v1/core/sched/scheduler.py": "c67bda2886b52865ddafabaae7d797c359e930752f374421a33e537d94a5f45a",
+      "v1/core/single_type_kv_cache_manager.py": "8c9030040cbc3b7176e228e10ff6491c3cf6c3e95bdfb573532fcf75f5385ebd",
+      "v1/engine/core.py": "6fdd067f54e5d42c57ff413e292685f5bdf6f343498d85c9262567f1eb746916",
+      "v1/outputs.py": "9860c23e2afab49933735ea14073e4f81a1732e4f8256b197cee5b19020345ac",
+      "v1/request.py": "6085b0668f41d56cd81ef483c06456f4ebe88bc1d46c8131d7134182d7893012",
+      "v1/worker/kv_connector_model_runner_mixin.py": "4b3d86125114857a6af0e60b2f37a338f75df497967b8416b719bb0a2af24c09"
+    }
+  },
+  "python_files": {
+    "patch/platform/patch_use_v2_model_runner.py": "5ed5e80deea387d989a7b291b84166368a156d6e2c4928949fb2bb5243672c55"
+  },
+  "reference_commit": "54b01c871cdb53b10938a7836f60901feeea42cf",
+  "vllm": "0.27.1+empty"
+}

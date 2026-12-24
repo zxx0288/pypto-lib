@@ -1,0 +1,28 @@
+{
+  "ascend": "0.19.1rc2.dev2054+gc2d7f6d0a.d20261205",
+  "binding": "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so",
+  "core": {
+    "config/vllm.py": "66e82e95c5cdbb88715e25feb65f4cc2be83cd67bff5b5f703d52dea43a0815e",
+    "v1/core/sched/output.py": "51643386fab3a56b7747aa784ad657833966ebe823acee1f37222e33c1e5696a",
+    "v1/core/sched/scheduler.py": "c67bda2886b52865ddafabaae7d797c359e930752f374421a33e537d94a5f45a",
+    "v1/outputs.py": "9860c23e2afab49933735ea14073e4f81a1732e4f8256b197cee5b19020345ac",
+    "v1/worker/gpu/block_table.py": "14aa78fd3cfabba6309f5c503dbfb723f6e9c55f9c09d69936019c3f2b00f4de"
+  },
+  "plugin": {
+    "_build_info.py": "400710a4a11d4920f95a73ac0af41a5e2f70bb2c5369c545c02cd4c48d209755",
+    "core/deepseek_v41.py": "762cd12483e90a0640366dfc748fe08fea044232ff8f648c8297640201c15ea8",
+    "models/deepseek_v41/indexer.py": "6b35b9188734b924dc3a5b80fe9eaa10e4259fe8ee3d1c30d6d0f80e1e6ab69d",
+    "patch/platform/patch_private_circle_pool.py": "186c8629536f6ecc641406284d3597444437380b8cc4696f4c0c59da2fbafc50",
+    "speculative_mode.py": "46c672e2ebdb54c33fdf401a4333f4c5fd2e46791bccf0ecc5be429d2448b9ad",
+    "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so": "c18a6d20527329df9e1dfed0287051caafeb52a69ff9b75c656bae0a7ae8e63a",
+    "worker/model_runner_v1.py": "813caf4e08e8b1e512cfd57fa3b1ed44638941f37d8261750eae2209e231e35e",
+    "worker/v2/block_table.py": "e146d03b6ee17b55adc44738f62f190dd07572b6abde2913d1840be578a30d99",
+    "worker/v2/model_runner.py": "15e97c9aedb76a122cbf0df174a10bf09ec58a9f5004ce134e460850ee80e83d",
+    "worker/worker.py": "8e8c76df9eda05a21c76515ddf3bc45f278412ab794116975408ae55012010d4"
+  },
+  "python_files": {
+    "patch/platform/patch_use_v2_model_runner.py": "5ed5e80deea387d989a7b291b84166368a156d6e2c4928949fb2bb5243672c55"
+  },
+  "reference_commit": "54b01c871cdb53b10938a7836f60901feeea42cf",
+  "vllm": "0.27.1+empty"
+}
