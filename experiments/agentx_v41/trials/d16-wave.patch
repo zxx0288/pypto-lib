@@ -1,0 +1,84 @@
+--- a/worker_local.py
++++ b/worker_local.py
+@@ -140,6 +140,64 @@
+ from wzc_online.protocol import merge_output
+ from dspark_kernel import rank_local_stage
+
++def _dummy_markov_backend():
++    """Check the bindings used by the local vLLM Ascend DSpark proposer."""
++    import hashlib
++    from pathlib import Path
++    from vllm_ascend.sample import autofuse_sampling as sampling
++    from vllm_ascend.spec_decode import llm_base_proposer as proposer
++    for module, expected in (
++        (sampling, "08da56ee86163b0ccee5b4243ee50eb7cb05d968f3892d2c78fc1fcbc62e436e"),
++        (proposer, "011c5182b7cefb5da04582fd48ef4b5262be4cacf2f86046175beaab36398976"),
++    ):
++        if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
++            raise RuntimeError("Unexpected local DSpark source: " + module.__name__)
++    if proposer.markov_greedy_step is not sampling.markov_greedy_step:
++        raise RuntimeError("Unexpected local Markov binding")
++    return proposer, sampling.markov_greedy_step, sampling._markov_greedy_step_impl
++
++
++def _run_prefix_dummy(worker, run):
++    """The local DP companion has no consumer for its native draft tokens.
++
++    Keep the full forward, collectives and all K draft steps. Only the
++    one-row dummy uses Ascend's eager Markov function to avoid specializing
++    a new pair of static kernels for each draft position on the critical path.
++    """
++    from threading import get_ident
++    proposer, original, eager = worker._dummy_backend
++    owner = get_ident()
++    count = 0
++    wave = worker._wave_id + 1
++    rank = worker.online.rank
++    def dispatch(logits, idx, draft_token_ids, markov_embed, markov_bias):
++        nonlocal count
++        if get_ident() == owner and logits.shape[0] == 1:
++            count += 1
++            return eager(logits, idx, draft_token_ids, markov_embed, markov_bias)
++        return original(logits, idx, draft_token_ids, markov_embed, markov_bias)
++
++    # One foreground execution per Worker process. Background calls still
++    # see the original sampler. Never touch the shared dispatcher flags.
++    if proposer.markov_greedy_step is not original:
++        raise RuntimeError("Local Markov binding changed after initialization")
++    trace = not getattr(worker, "_dummy_reported", False)
++    if trace:
++        audit("prefix_dummy_enter", rank=rank, wave=wave)
++    start = time.monotonic_ns()
++    proposer.markov_greedy_step = dispatch
++    try:
++        run(worker)
++    finally:
++        proposer.markov_greedy_step = original
++    if trace or (count and not getattr(worker, "_dummy_eager_reported", False)):
++        audit("prefix_dummy_return", rank=rank, wave=wave, eager_steps=count,
++              elapsed_us=(time.monotonic_ns() - start) // 1000)
++        worker._dummy_reported = True
++        if count:
++            worker._dummy_eager_reported = True
++
++
+ class Split:
+     def __init__(self):
+         self.waiting = {}
+@@ -212,6 +270,7 @@
+
+ class GraphLocal(LocalCheck,OnlineWorker):
+     def initialize_from_config(self,config=None,**kw):
++        self._dummy_backend = _dummy_markov_backend()
+         self._split=Split()
+         self._local_ready={}
+         self._local_out=None
+@@ -257,7 +316,7 @@
+                 if local is not None:self.online.request.routes.check_writes(local)
+             with rank_local_stage(self.group,"local prefix completion",status=self._status):
+                 if local is None:
+-                    NPUWorker.execute_dummy_batch(self)
++                    _run_prefix_dummy(self, NPUWorker.execute_dummy_batch)
+                 else:
+                     out=NPUWorker.execute_model(self,local)
+                     if out is None:out=NPUWorker.sample_tokens(self,None)

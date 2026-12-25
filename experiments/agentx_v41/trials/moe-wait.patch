@@ -1,0 +1,167 @@
+--- a/integration/overlay/wzc_online/rank.py
++++ b/integration/overlay/wzc_online/rank.py
+@@ -214,6 +214,8 @@
+     def close(self):
+         if self.graphs or getattr(self, "slots", None):
+             self.request.routes.close(lambda: torch.npu.synchronize(self.device))
++            if DIRECTORY:
++                _dump_ring(self.kernel, self.rank)
+             for graph in self.graphs.values():
+                 graph.reset()
+             self.graphs.clear()
+@@ -221,3 +223,51 @@
+         if getattr(self, "timeline", None) is not None:
+             self.timeline.flush()
+         super().close()
++
++
++# Diagnostic graph only. The CPU reads the ring after the existing stream drain.
++def _decode_ring(data, rank):
++    import struct
++    if len(data) != 720896:
++        raise ValueError("Wrong diagnostic ring size")
++    rows = []
++    for i, rec in enumerate(struct.iter_unpack("<16Q", data)):
++        tag, epoch, writer, active, pos, value, time0, time1, stalled, confirm = rec[:10]
++        if not tag and not any(rec):
++            continue
++        if (epoch == 0 or writer != rank or confirm != epoch or epoch // 40 % 512 != i // 11
++                or active > 48 or active % 6 or any(rec[10:])):
++            raise ValueError(f"Invalid diagnostic record {i}")
++        head = f"rank={rank} epoch={epoch} rows={active}"
++        if tag == 0x41585731 and pos == i % 11 and pos < 8 and epoch % 40 == 1:
++            msg = (f"AXW1 {head} peer={pos} misses={value} wait={time0} "
++                   f"combine={time1} stalled={stalled}")
++        elif tag == 0x41584631 and i % 11 >= 8 and pos == (1, 20, 40)[i % 11 - 8] and time0 in (0, 1):
++            msg = f"AXF1 {head} layer={pos} cores={value} fused={time0}"
++        else:
++            raise ValueError(f"Invalid diagnostic tag or position {i}")
++        rows.append((epoch, i, msg))
++    if not rows:
++        raise ValueError("No diagnostic device records")
++    return [x[2] for x in sorted(rows)]
++
++
++def _dump_ring(kernel, rank):
++    # No logging or D2H commands inside the measured steps.
++    import os
++    from pathlib import Path
++    import warnings
++    try:
++        slot = kernel.slots["target_fwd_moe_workspace"]
++        if slot.numel() != 228589568 or slot.element_size() != 1 or not slot.is_contiguous():
++            raise ValueError("Unexpected communication slot")
++        data = slot.view(-1).narrow(0, 227868672, 720896).detach().cpu().numpy().tobytes()
++        lines = _decode_ring(data, rank)
++        root = Path(DIRECTORY)
++        root.mkdir(parents=True, exist_ok=True)
++        path = root / f"axdev-{os.getpid()}-{rank}-{time.time_ns()}.log"
++        with path.open("x", encoding="utf8") as f:
++            f.write("\n".join(lines) + "\n")
++    except Exception as exc:
++        warnings.warn(f"Missing diagnostic device trace for rank {rank}: {exc}", RuntimeWarning)
++
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -2559,6 +2559,11 @@
+     uint32_t hc_prefetch_tok = ~0u;
+ #endif
+
++#if defined(__DAV_VEC__) && defined(MEGA_MHC_FFN)
++    // Diagnostic build only. Includes productive reduction work, not pure wait.
++    const auto ax_reduce_start = static_cast<uint64_t>(asc_get_system_cycle());
++    uint32_t ax_no_progress = 0;
++#endif
+     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[ConfigT::num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
+     comm::wait_until([&]() __aicore__ {
+         const uint32_t prev_rem = reduce.num_remaining_tokens;
+@@ -2579,8 +2584,12 @@
+         if (poll_epilogue() and reduce_done)
+             return true;
+         if constexpr (kLowLatency) {
+-            if (reduce.num_remaining_tokens == prev_rem)
++            if (reduce.num_remaining_tokens == prev_rem) {
++#if defined(__DAV_VEC__) && defined(MEGA_MHC_FFN)
++                ++ax_no_progress;
++#endif
+                 comm::backoff();
++            }
+         }
+         return false;
+     }, [&]() __aicore__ {
+@@ -2607,14 +2616,42 @@
+
+     for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += topology.vectors()) {
+         const auto ready_prefix_ptr = kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx);
++#if defined(__DAV_VEC__) && defined(MEGA_MHC_FFN)
++        uint32_t ax_miss = 0;
++        const auto ax_start = static_cast<uint64_t>(asc_get_system_cycle());
++#endif
+         comm::wait_until([&]() __aicore__ {
+             if (asc_load_dev(ready_prefix_ptr) == ~uint64_t{0})
+                 return true;
++#if defined(__DAV_VEC__) && defined(MEGA_MHC_FFN)
++            ++ax_miss;
++#endif
+             comm::backoff();
+             return false;
+         }, [&]() __aicore__ {
+             comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
+         });
++#if defined(__DAV_VEC__) && defined(MEGA_MHC_FFN)
++        const auto ax_end = static_cast<uint64_t>(asc_get_system_cycle());
++        const auto ax_epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
++        // Once per 40 target dispatches, one record per peer. Epoch is workspace local.
++        if (ax_epoch % 40u == 1u && kWorkspace.next_offset <= 227868672ull &&
++                kWorkspace.get_num_bytes() == 228589568ull && kConfig.num_ranks == 8u) {
++            // Reserved diagnostic tail. Exactly one lane per peer, separate 128-byte sectors.
++            const uint64_t ax_row = ((ax_epoch / 40u) % 512u) * 11u + peer_idx;
++            auto* ax_out = reinterpret_cast<__gm__ uint64_t*>(buffer + 227868672ull + ax_row * 128u);
++            asc_store_dev(ax_out + 0, uint64_t{0x41585731u});
++            asc_store_dev(ax_out + 1, ax_epoch);
++            asc_store_dev(ax_out + 2, static_cast<uint64_t>(rank_idx));
++            asc_store_dev(ax_out + 3, static_cast<uint64_t>(num_tokens));
++            asc_store_dev(ax_out + 4, static_cast<uint64_t>(peer_idx));
++            asc_store_dev(ax_out + 5, static_cast<uint64_t>(ax_miss));
++            asc_store_dev(ax_out + 6, ax_end - ax_start);
++            asc_store_dev(ax_out + 7, ax_start - ax_reduce_start);
++            asc_store_dev(ax_out + 8, static_cast<uint64_t>(ax_no_progress));
++            asc_store_dev(ax_out + 9, ax_epoch);
++        }
++#endif
+     }
+ }
+
+@@ -4083,6 +4120,32 @@
+     deep_gemm::mega_moe::mega_moe_device<kNumTopk, kLowLatency>(
+         workspace, output, nullptr, weights, active, 10.0f, sym, core, lane, topology,
+         route_ids, route_weights, hc_args, input_acts, input_prepared, native_w13, low_latency);
++#if defined(__DAV_VEC__) && !defined(MOE_HC_POST)
++    // Explicit positive AND fallback observations on the same target layers.
++    if (core == 0 && lane == 0 && native_w13 && (layer == 1 || layer == 20 || layer == 40)) {
++        auto* ax_base = sym.template get_base_ptr<__gm__ uint8_t*>();
++        const auto ax_epoch = asc_load_dev(workspace.dispatch_epoch.get_ptr(ax_base));
++#ifdef MEGA_MHC_FFN
++        constexpr uint32_t ax_fused = 1;
++#else
++        constexpr uint32_t ax_fused = 0;
++#endif
++        if (ax_epoch && workspace.next_offset <= 227868672ull && workspace_bytes == 228589568ull &&
++                prepared_rows_arg <= 64) {
++            const uint64_t ax_slot = layer == 1 ? 8u : (layer == 20 ? 9u : 10u);
++            const uint64_t ax_row = ((ax_epoch / 40u) % 512u) * 11u + ax_slot;
++            auto* ax_out = reinterpret_cast<__gm__ uint64_t*>(ax_base + 227868672ull + ax_row * 128u);
++            asc_store_dev(ax_out + 0, uint64_t{0x41584631u});
++            asc_store_dev(ax_out + 1, ax_epoch);
++            asc_store_dev(ax_out + 2, static_cast<uint64_t>(sym.rank_idx));
++            asc_store_dev(ax_out + 3, static_cast<uint64_t>(active));
++            asc_store_dev(ax_out + 4, layer);
++            asc_store_dev(ax_out + 5, static_cast<uint64_t>(active_cores));
++            asc_store_dev(ax_out + 6, static_cast<uint64_t>(ax_fused));
++            asc_store_dev(ax_out + 9, ax_epoch);
++        }
++    }
++#endif
+ #ifdef __DAV_VEC__
+     constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
+     set_loop_size_ubtoout(unit_loop);

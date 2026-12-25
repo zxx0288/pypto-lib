@@ -1,0 +1,24 @@
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -3966,7 +3966,7 @@
+         native_w13 != (dimension(args, kFirstWeightArg + 4, 1) == 1))
+         trap();
+     if (native_w13) {
+-        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 64 ||
++        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || (max_tokens != 32 && max_tokens != 64) ||
+             dimension(args, kFirstWeightArg + 2, 0) != 48 ||
+             dimension(args, kFirstWeightArg + 4, 0) != 48 || dimension(args, kFirstWeightArg + 4, 2) != 128 ||
+             dimension(args, kFirstWeightArg, 2) != 128 || dimension(args, kFirstWeightArg + 2, 2) != 128)
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/mega_moe.py
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/mega_moe.py
+@@ -41,8 +41,8 @@
+     test_experts = args.ep * args.experts_per_rank
+     if args.experts_per_rank <= 0 or not config.FLASH.num_experts_per_tok <= test_experts <= 384:
+         parser.error("--experts-per-rank must give between TopK and 384 total routed experts")
+-    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) != (8, 48, 64):
+-        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 64 physical tokens")
++    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) not in ((8, 48, 32), (8, 48, 64)):
++        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 32 or 64 physical tokens")
+     device_ids = list(range(args.ep)) if args.device is None else [int(value) for value in args.device.split(",")]
+     if len(device_ids) != args.ep or len(set(device_ids)) != args.ep:
+         parser.error("--device must name one distinct device per EP rank")

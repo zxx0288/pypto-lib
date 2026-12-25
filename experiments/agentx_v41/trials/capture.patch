@@ -1,0 +1,63 @@
+--- a/packed_engram.py
++++ b/packed_engram.py
+@@ -58,7 +58,9 @@
+
+     @contextmanager
+     def install(*args, **kwargs):
+-        with previous(*args, **kwargs) as build:
++        # Install before serving_dump captures the factory for mapped EP8 files.
++        from worker_compat import use_persistent_worker
++        with use_persistent_worker(), previous(*args, **kwargs) as build:
+             from pypto_serving.model.deepseek_v41 import resident_resources as rr
+             require(sha(rr.__file__) == RESOURCE_SHA, "unrecognized Serving source")
+             detect, bind = rr._uses_external_engram_windows, rr._bind_engram_window_arguments
+diff --git a/worker_compat.py b/worker_compat.py
+new file mode 100644
+--- /dev/null
++++ b/worker_compat.py
+@@ -0,0 +1,45 @@
++"""R8 capture-only bridge for pypto-serving e4173a7b and PyPTO 9cdff3ec."""
++from contextlib import contextmanager
++from inspect import getsourcefile, signature
++from pathlib import Path
++import hashlib
++
++DRIVER = "f7333628a00fab7f1142bca5aa7c4c85c81cdd7d4c9992341ab304095da296c6"
++RESOURCES = "2201ebd6626824b63effa35c1207c2eeb64f0d148daf315ce0ccd39586ed42c3"
++
++
++def _check_file(f, expected):
++    if not f or hashlib.sha256(Path(f).read_bytes()).hexdigest() != expected:
++        raise RuntimeError("R8 runtime source does not match the checked version")
++
++
++@contextmanager
++def use_persistent_worker():
++    from pypto.runtime import DistributedWorker
++    from pypto_serving.model.deepseek_v41 import resident_resources as rr
++
++    _check_file(rr.__file__, RESOURCES)
++    _check_file(getsourcefile(DistributedWorker), DRIVER)
++    ctor = signature(DistributedWorker.__init__)
++    # This pinned runtime keeps persistent windows across launch boundaries.
++    # It accepts neither the old reset keyword nor the old reset hook.
++    if ("persistent" not in ctor.parameters or "reset_persistent_windows" in ctor.parameters
++            or hasattr(DistributedWorker, "_reset_persistent_domains")):
++        raise RuntimeError("Unexpected persistent window contract")
++
++    previous = rr.make_segment_worker
++
++    def create(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
++        items = [program.compiled for program in programs]
++        options = dict(config=run_config, persistent=True, window_sources=window_sources,
++                       inherited_host_tensors=inherited_host_tensors)
++        ctor.bind(None, items, **options)
++        print("R8_WORKER_API persistent=1", len(items), len(inherited_host_tensors), flush=True)
++        # Never retry a partially initialized worker on TypeError.
++        return DistributedWorker(items, **options)
++
++    rr.make_segment_worker = create
++    try:
++        yield
++    finally:
++        rr.make_segment_worker = previous

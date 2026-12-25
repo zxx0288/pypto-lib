@@ -1,0 +1,3056 @@
+diff --git a/boundary.py b/boundary.py
+new file mode 100644
+--- /dev/null
++++ b/boundary.py
+@@ -0,0 +1,30 @@
++def cap(width,budget,length,computed,hit=0):
++    left=length-computed
++    if hit and computed<hit and left-1<=hit-computed:
++        # A standalone private ring must replay the window AND make progress.
++        # Leave the original chunk intact when the only new row is its tail.
++        return min(width,budget)
++    return min(width,budget,left-1) if left>1 else min(width,budget)
++if __name__=='__main__':
++    tests=0
++    for length in (1,2,127,128,129,130,255,256,257,131071,131072,131073):
++        for hit in set([0,max(length-1,0),max(0,length-256),max(0,length-384)]):
++            for budget in (7,25,30,255,256,2048):
++                pos=hit
++                while pos<length:
++                    n=cap(length-pos,budget,length,pos)
++                    assert 0<n<=budget and (pos+n<length or n==1)
++                    pos+=n
++                assert pos==length and cap(6,budget,length,length)==6
++                tests+=1
++    print('BOUNDARY_OK',tests)
++    assert cap(129,2048,131073,130944,131072)==129
++    assert cap(256,2048,131072,130816,130944)==255
++    for hit in (128,256,1024,130944,131072,131200):
++        for rewind in (128,256):
++            if hit<rewind:continue
++            for end in range(hit+1,hit+259):
++                n=cap(end-hit+rewind,2048,end,hit-rewind,hit)
++                assert rewind<n<=end-hit+rewind
++                assert (end-hit==1)==(n==end-hit+rewind)
++    print('ROLLBACK_OK')
+diff --git a/buffers.py b/buffers.py
+new file mode 100644
+--- /dev/null
++++ b/buffers.py
+@@ -0,0 +1,610 @@
++"""Fixed addresses, dynamic row -> slot mapping. Only live rows are published."""
++import time
++import json
++import os
++from .packed_prefix import FIELD, PackedHistory
++from dataclasses import replace
++from itertools import zip_longest
++from pathlib import Path
++
++import torch
++
++from .kv import producers
++from .page_lease import budget, from_request, disjoint
++from .transfer_four import DirectInputs, FAMILIES, PrivateReset, transfer
++from .worker_routes import NativeRoutes, original_inputs
++from .protocol import DEFAULT_SLOTS, VOCAB, WIDTH, validate_slots
++
++# Signed one-shot marker in the existing K5 ABI. The drafter only assigns
++# owners at count == 0. prepare/accept clamp negatives to zero, accept
++# advances anchor + committed by one and clears the marker on the device.
++FIRST_TARGET_ONLY = -1
++
++# The K5 graph uses the same neutral values for greedy requests and inactive rows.
++_SAMPLING = {
++    "sampling_temperatures": (torch.float32, 1e-5),
++    "sampling_top_ps": (torch.float32, 1.0),
++    "sampling_seeds": (torch.int64, 0),
++}
++_LONG_TABLES = ("target_c1a_table", "target_c2a_table")
++_SLOT_TABLES = ("slot_ids", "state_block_table", "target_window_table", "draft_table", *_LONG_TABLES)
++_NEUTRAL = tuple(default for _, default in _SAMPLING.values())
++_EMPTY = ((None, -1, -1), None)
++
++
++def reserve(checkpoint, rank, device, context, capacity=DEFAULT_SLOTS):
++    validate_slots(capacity)
++    import decode_fwd as abi
++    from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
++    from pypto_serving.model.deepseek_v41.dspark_resources import (
++        DSPARK_PADDED_ROWS, DSparkResourceLayout, allocate_dspark_host_resources,
++    )
++    from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
++    from pypto_serving.model.deepseek_v41.weight_loader import plan_layers
++    from rope_tables import prepare_decode_rope_tables
++
++    if not 384 <= context <= 1048576:
++        raise ValueError("Need three rolling pages and at most 1M positions")
++    layers = plan_layers(json.loads((Path(checkpoint) / "config.json").read_text()))
++    groups = build_cache_groups(layers, context, dp_size=8, request_slots=capacity)
++    plan = plan_decode_cache_pools(layers, groups, max_seq_len=context, request_slots=capacity,
++                                   primary_num_blocks=groups[0].max_blocks_per_seq * capacity,
++                                   abi=abi, max_prefill_tokens=min(context, 384),
++                                   private_history_pages=budget(capacity, context))
++    layout = DSparkResourceLayout(8, context, vocab_size=VOCAB)
++    resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
++    step = resources.decode_slot(0)
++    values = {name: t[rank].clone().to(device) for name, t in step.workspace.items()}
++    for name in layout.state_shapes:
++        values[name] = resources.state[name][rank].clone().to(device)
++    for name, t in step.cache_tables.items():
++        values[name + "_table"] = t[rank].clone().to(device)
++    values["c2a_index_block_table"] = values["target_c2a_table"]
++    values["c1a_index_block_table"] = values["target_c1a_table"]
++    values["qkv_rope_tables"] = prepare_decode_rope_tables(context).to(device)
++    values["draft_rope_table"] = values["qkv_rope_tables"][0]
++    values["sample_logits_buf"] = torch.empty((DSPARK_PADDED_ROWS, VOCAB), dtype=torch.float32, device=device)
++    values["rank"] = rank
++    values["local_moe_tokens"] = values["attention_count"] = 0
++    values["draft_window_cache"] = torch.zeros((3, 48, 128, 1, 528), device=device, dtype=torch.uint8)
++    for spec in plan.buffers:
++        dtype = torch.uint8 if spec.dtype == torch.float8_e8m0fnu else spec.dtype
++        values[spec.name] = torch.zeros(spec.shape[1:], dtype=dtype, device=device).view(spec.dtype)
++    return values, resources, plan, layers
++
++
++class PendingImport:
++    """One private conversion. Do not publish native bindings or a validation hit yet."""
++
++    @staticmethod
++    def source(req):
++        packet = req.private or {}
++        receipt = packet.get("pd_ready_import")
++        if receipt is None:
++            from local_ready import confirmed
++            return confirmed(req)
++        rid, n, handle, pages, state, ring, kept = receipt
++        pages, ring = tuple(pages), tuple(ring)
++        if (rid != req.rid or type(n) is not int or n != req.computed or n <= 0
++                or len(req.prompt) != n + 1 or req.bound or packet.get("confirmed_length") != n
++                or packet.get("bounded_replay_length") != 0 or packet.get("draft_write_start") != n
++                or type(handle) is not int or packet.get("allocation_handle") != handle
++                or type(kept) is not int or not 0 <= kept < len(pages)
++                or len(req.blocks) != 4 or len(pages) != (n + 127) // 128
++                or tuple(req.blocks[0][:len(pages)]) != pages or tuple(req.blocks[1][:1]) != (state,)
++                or type(state) is not int or state <= 0 or state in pages):
++            raise RuntimeError("Mismatched D import receipt")
++        width = packet["blocks_per_allocation"]
++        required = {1 + handle * width + j % width
++                    for j in range(max(0, n-128)//128, len(pages))}
++        if not required.issubset(ring):
++            return None
++        return pages, state, kept
++
++    @staticmethod
++    def check_batch(rows):
++        """Two arrivals can share confirmed history, never state, tails or rings."""
++        shared, exclusive, rings, unknown = set(), set(), set(), set()
++        for req in rows:
++            proof = PendingImport.source(req)
++            packet = req.private or {}
++            if proof is None:
++                if len(req.blocks) != 4 or not req.blocks[1] or "allocation_handle" not in packet:
++                    return False
++                pages, state = req.blocks[0][:(req.computed + 127)//128], req.blocks[1][0]
++                if unknown.intersection(pages) or shared.intersection(pages):
++                    return False
++                unknown.update(pages)
++                kept = 0
++            else:
++                pages, state, kept = proof
++                if unknown.intersection(pages):
++                    return False
++            handle = packet["allocation_handle"]
++            fresh = set(pages[kept:]) | {state}
++            if (handle in rings or state in pages or not exclusive.isdisjoint(pages)
++                    or not fresh.isdisjoint(shared) or not fresh.isdisjoint(exclusive)):
++                raise RuntimeError("Batch imports share a mutable page or ring")
++            shared.update(pages[:kept])
++            exclusive.update(fresh)
++            rings.add(handle)
++        return True
++
++    @staticmethod
++    def addresses(src):
++        return {k: (id(t), t.data_ptr(), t.shape, t.stride(), t.dtype, t.device, tuple(ids))
++                for k, (t, ids) in src.items()}
++
++    def __init__(self, req, src, dirty, requantize):
++        self.key = req.key
++        self.proof = self.source(req)
++        self.sources = src
++        self.snapshot = self.addresses(src)
++        self.dirty, self.requantize = dirty, requantize
++        self.done = torch.npu.Event()
++        self.ready = self.used = False
++        self.errors, self.decisions = [], []
++
++    def wait(self):
++        if self.ready:
++            raise RuntimeError("Repeated KV import wait")
++        self.done.synchronize()
++        self.ready = True
++
++    def consume(self, req, src, dirty, requantize):
++        if (not self.ready or self.used or req.key != self.key or self.source(req) != self.proof
++                or self.dirty != dirty or self.requantize != requantize
++                or self.snapshot != self.addresses(src)):
++            raise RuntimeError("KV import changed before publication")
++        self.used = True
++        return self.result
++
++
++class BatchState:
++    def __init__(self, checkpoint, kernel, rank, device, weights, context, capacity=DEFAULT_SLOTS):
++        self.capacity = validate_slots(capacity)
++        self.rank = rank
++        self.context = context
++        values, self.resources, self.plan, self.layers = reserve(checkpoint, rank, device, context, self.capacity)
++        if weights.keys() & values.keys():
++            raise ValueError("Duplicate weight/buffer input")
++        values.update(weights)
++        self.values = original_inputs(kernel, values)
++        self.ptrs = {k: (v.data_ptr(), v.shape, v.dtype, v.stride()) for k, v in self.values.items()
++                     if torch.is_tensor(v)}
++        self.routes = NativeRoutes(self.values, context, self.capacity, self.plan.source_shapes('index_cache_pool')[-1][0])
++        self.owners = [None] * self.capacity
++        self.packed = PackedHistory(self.capacity)
++        # Never reuse packed donors as validation receipts or vice versa.
++        self.validated = PackedHistory(self.capacity)
++        # Upper bound, in original token positions, on the region the private
++        # long pools may have written. Unknown at capture / first use. Never
++        # shared with the native allocator, prefix cache or the draft ring.
++        self._dirty_ends = ([context] * self.capacity
++                            if os.environ.get("PD_BOUNDED_CLEAR") == "1" and WIDTH == 6
++                            else None)
++        self.reuse_packed = os.environ.get("PD_REUSE_PACKED", "1") == "1"
++        self.packed_stats = {}
++        self._upload_failed = False
++        self._reset_stream = None
++        self._binding = None
++        step = self.resources.decode_slot(0)
++        # Serving now gives each in-flight step its own row-to-slot mapping.
++        # Bind the tables that _upload_tables actually reads. Only token and
++        # metadata pools remain generation-owned across steps.
++        self._step_state = replace(self.resources.state, slot_ids=step.slot_ids,
++                                   generations=step.generations)
++        self._tables = {name + "_table": table[rank] for name, table in step.cache_tables.items()}
++        self._tables["state_block_table"] = step.workspace["state_block_table"][rank]
++        self._tables["slot_ids"] = step.slot_ids[rank]
++        self._tables["generations"] = step.generations[rank]
++        for name, (dtype, _) in _SAMPLING.items():
++            if name not in step.workspace or name not in self.values:
++                raise ValueError("Missing K5 sampling input " + name)
++            host = step.workspace[name][rank]
++            for table in (host, self.values[name]):
++                if table.dtype != dtype or table.shape != self._tables["slot_ids"].shape:
++                    raise ValueError("Invalid K5 sampling input " + name)
++            self._tables[name] = host
++        # Reused until shutdown. OnlineRank.bind drains the stream before
++        # publishing a changed binding, so these buffers cannot be overwritten.
++        self._staging = {}
++        self._slot_staging = {}
++        if torch.device(device).type == "npu":
++            self._staging = {name: table.pin_memory() for name, table in self._tables.items()
++                             if name in self.values}
++            # Every incoming slot has a distinct source until the wave's stream wait.
++            self._slot_staging = {name: self.resources.state[name][rank].pin_memory()
++                                  for name in ("state_tokens", "state_meta")}
++        self._long_views = self._long_table_views()
++        pages = {}
++        self._page_tables = []
++        for name in ("target_window_table", "target_c1a_table", "target_c2a_table"):
++            width = self._tables[name].shape[-1]
++            if width not in pages:
++                pages[width] = torch.arange(self.capacity * width, dtype=torch.int32, device="cpu").reshape(
++                    self.capacity, width
++                )
++            if self.routes.pooled and name in _LONG_TABLES:
++                pages[width].fill_(-1)
++            self._page_tables.append((name, pages[width]))
++
++    def verify(self):
++        if self._upload_failed:
++            raise RuntimeError("Cannot reuse state after a failed upload")
++        self.routes.verify_aliases()
++        for k, saved in self.ptrs.items():
++            t = self.values[k]
++            if (t.data_ptr(), t.shape, t.dtype, t.stride()) != saved:
++                raise RuntimeError("Captured address/shape changed: " + k)
++
++    def wait_upload(self, stream):
++        try:
++            self.routes.wait_upload(stream)
++        except BaseException:
++            # The device may still reference the pinned input. Do not retry in place.
++            self._binding = None
++            self._upload_failed = True
++            raise
++
++    def setup_private_reset(self):
++        """Prove the four writable pools are separate from every other graph input."""
++        self.verify()
++        names = (*FAMILIES, "draft_window_cache", "window_cache_pool", "state_cache_pool")
++        device = self.values["native_direct_complete"].device
++        spans = {}
++        for name, tensor in self.values.items():
++            if torch.is_tensor(tensor) and tensor.device == device and tensor.numel():
++                storage = tensor.untyped_storage()
++                spans[name] = (storage.data_ptr(), storage.data_ptr() + storage.nbytes())
++        for name in names:
++            start, end = spans[name]
++            if (not self.values[name].is_contiguous() or not start
++                    or any(lo < end and start < hi for k, (lo, hi) in spans.items() if k != name)):
++                raise RuntimeError("Private reset requires disjoint storage")
++        self._reset_stream = torch.npu.Stream()
++        self._private_spans = tuple(spans[k] for k in names)
++
++    def check_import_batch(self, arrivals):
++        return PendingImport.check_batch(arrivals)
++
++    def start_private_reset(self, fence, inputs, event, *, worker=None, req=None):
++        if self._reset_stream is None:
++            return
++        # Only private destinations are dereferenced here. The normal handoff
++        # still verifies all captured addresses and native aliases after poll.
++        for name in (*FAMILIES, "draft_window_cache"):
++            v = self.values[name]
++            if (v.data_ptr(), v.shape, v.dtype, v.stride()) != self.ptrs[name]:
++                raise RuntimeError("Private pool changed before reset")
++        slot = inputs.key[1]
++        if (self.owners[slot] != fence.owner or self._binding is None
++                or tuple(key for key, _ in self._binding) != fence.readers
++                or self._reset_stream == torch.npu.current_stream()):
++            raise RuntimeError("Private reset has no independent slot or stream")
++        dirty = None if self._dirty_ends is None else self._dirty_ends[slot]
++        extent = None
++        if self.routes.pooled:
++            if req is None or req.key != inputs.key:
++                raise RuntimeError("Missing early owner")
++            extent = from_request(req,self.context)
++            # Other retiring slots may still have readers. Fall back to drained import.
++            if any(k != fence.owner and not disjoint(extent,v) for k,v in self.routes.leases.items()):
++                return
++        if worker is not None and req is not None and PendingImport.source(req) is not None:
++            self._start_import(worker, req, fence, inputs, event, dirty)
++            return
++        reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty, extent)
++        if event.query() or not self.routes.reserve_private(fence, inputs.key):
++            return
++        # No origin, donor or table is released. A failed write poisons the
++        # rank. OnlineRank.close drains *all* streams before dropping storage.
++        inputs.reset = reset
++        reset.enqueue(self._reset_stream)
++
++    def _start_import(self, worker, req, fence, inputs, event, dirty):
++        self.verify()
++        if inputs.key != req.key or inputs.used or inputs.length != req.computed:
++            raise RuntimeError("Stale KV import destination")
++        src = producers(worker, req)
++        stores = set()
++        for tensor, _ in src.values():
++            storage = tensor.untyped_storage()
++            start = storage.data_ptr()
++            if tensor.device != self.values["native_direct_complete"].device or not start:
++                raise RuntimeError("Invalid native source device")
++            stores.add((start, start + storage.nbytes()))
++        if any(a < d and c < b for a, b in stores for c, d in self._private_spans):
++            raise RuntimeError("KV import would overwrite native storage")
++        requantize = worker.online.allow_requantize
++        pending = PendingImport(req, src, dirty, requantize)
++        if event.query() or not self.routes.reserve_private(fence, req.key, pending.proof):
++            return
++        inputs.imported = pending
++        begin = time.perf_counter_ns()
++        with torch.npu.stream(self._reset_stream):
++            # Never invalidate the old slot's validation record before commit.
++            local = None
++            if self.reuse_packed:
++                local = PackedHistory(self.capacity)
++                local.entries[:] = self.validated.entries
++            pending.result = transfer(
++                src, self.values, self.plan, self.layers, req.slot, req.computed, self.context,
++                allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
++                direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
++                extent=from_request(req,self.context) if self.routes.pooled else None,
++                hint=req.private.get(FIELD), decisions=pending.decisions)
++            pending.done.record(self._reset_stream)
++        pending.host_us = (time.perf_counter_ns() - begin) // 1000
++        pending.old_pending = not event.query()
++
++    def prepare_inputs(self, worker, req):
++        if req.bound or "native_direct_complete" not in self.values:
++            raise RuntimeError("Expected a new direct row")
++        # The unpublished request owns a snapshot, independent of V1's mutable tables.
++        req.blocks = tuple(tuple(group) for group in req.blocks)
++        item = DirectInputs(producers(worker, req), self.layers, req.key, req.computed)
++        item.extent = from_request(req,self.context) if self.routes.pooled else None
++        return item
++
++    def initialize(self, worker, req, anchor, requantize, *, impl=transfer, sources=None, staged=False, defer_checks=False, prepared=None):
++        if defer_checks and (not staged or impl is not transfer or "native_direct_complete" not in self.values):
++            raise ValueError("Deferred import requires private staging and direct history")
++        self.verify()
++        from decode_metadata import (STATE_DRAFT_WRITE_START, STATE_DRAFT_COUNT,
++                                     STATE_ANCHOR, STATE_COMMITTED)
++        length = req.computed
++        if (req.ready or length != len(req.prompt) - 1 or anchor != req.prompt[-1]
++                or not 0 <= length < self.context):
++            raise RuntimeError("Invalid PyPTO first position")
++        if type(req.slot) is not int or not 0 <= req.slot < self.capacity:
++            raise ValueError("Invalid KV slot")
++        # _binding describes table contents, never ownership. A new generation
++        # can reuse the slot's static page numbers. Force a refresh on a retry.
++        if self._binding is not None and any(key == req.key for key, _ in self._binding):
++            self._binding = None
++        self.routes.before_stage(req.key)
++        extent=None
++        if self.routes.pooled:
++            if impl is not transfer:
++                raise RuntimeError("D16 requires direct transfer")
++            extent=from_request(req,self.context)
++            if any(not disjoint(extent,v) for v in self.routes.leases.values()):
++                raise RuntimeError("D16 page lease overlaps live or staged request")
++            if prepared is not None and prepared.extent != extent:
++                raise RuntimeError("D16 lease changed during early preparation")
++            self.routes.leases[req.key]=extent
++            base,count=extent
++            for name,table in self._page_tables:
++                if name in _LONG_TABLES:
++                    table[req.slot].fill_(-1)
++                    table[req.slot,:count]=torch.arange(base,base+count,dtype=torch.int32,device="cpu")
++        self.owners[req.slot] = None
++        # Mooncake exports target KV, never local DSpark draft history.
++        draft_start = length
++        errors = []
++        if sources is None:
++            sources = producers(worker, req)
++        decisions = []
++        # Keep the old conversion path available for byte comparisons.
++        kwargs = {} if extent is None else {"extent":extent}
++        if prepared is not None:
++            if (impl is not transfer or prepared.key != req.key
++                    or "native_direct_complete" not in self.values):
++                raise RuntimeError("Prepared input owner changed")
++            kwargs["prepared"] = prepared
++        if impl is transfer and "native_direct_complete" in self.values:
++            kwargs["direct_history"] = True
++            if self.reuse_packed:
++                kwargs.update(validated=self.validated, hint=(req.private or {}).get(FIELD),
++                              decisions=decisions)
++            else:
++                self.validated.entries[req.slot] = None
++            self.packed.entries[req.slot] = None
++        elif self.reuse_packed and impl is transfer:
++            kwargs.update(packed=self.packed, hint=(req.private or {}).get(FIELD), decisions=decisions)
++        else:
++            self.packed.entries[req.slot] = None
++        if self._dirty_ends is not None:
++            known = self._dirty_ends[req.slot]
++            # Revert to full clearing on any partial import, alternate transfer
++            # implementation or rejected publication.
++            self._dirty_ends[req.slot] = self.context
++            if impl is transfer:
++                kwargs["dirty_end"] = known
++        if defer_checks:
++            kwargs["defer_checks"] = True
++        if prepared is not None and prepared.imported is not None:
++            pending = prepared.imported
++            result = pending.consume(req, sources, kwargs.get("dirty_end"), requantize)
++            errors, decisions = pending.errors, pending.decisions
++            self.validated.entries[req.slot] = None
++            if not defer_checks:
++                flags, finish = result
++                result = finish(None if flags is None else flags.cpu())
++        else:
++            result = impl(sources, self.values, self.plan, self.layers,
++                               req.slot, length, self.context, allow_requantize=requantize,
++                               draft_start=draft_start, metrics=errors, **kwargs)
++        def finish_import(changed, bindings):
++            self.routes.stage(req.key, length, bindings)
++            if changed != len(errors):
++                raise RuntimeError("Incomplete KV probe")
++
++            host = self.resources.state
++            slot, r = req.slot, self.rank
++            host.reset_slot(r, slot, generation=req.generation)
++            host.initialize_slot(r, slot, generation=req.generation, prompt_length=len(req.prompt),
++                                 anchor_token=anchor, position_limit=self.context)
++            # initialize_slot also clears the generation-owned history. Correct
++            # both positions before publishing anything, including offset zero.
++            meta = host["state_meta"][r, slot]
++            meta[STATE_ANCHOR] = meta[STATE_COMMITTED] = length
++            meta[STATE_DRAFT_COUNT] = FIRST_TARGET_ONLY
++            meta[STATE_DRAFT_WRITE_START] = draft_start
++            for name in ("state_tokens", "state_meta"):
++                source = host[name][r, slot]
++                if staged and name in self._slot_staging:
++                    pinned = self._slot_staging[name][slot]
++                    pinned.copy_(source)
++                    self.values[name][slot].copy_(pinned, non_blocking=True)
++                else:
++                    self.values[name][slot].copy_(source)
++            self.packed_stats = {}
++            if kwargs.get("direct_history"):
++                self.packed_stats = {"direct_pages": length // 128, "encoded_rows":
++                    3 * ((length % 128) // 2) + length % 128}
++                self.packed_stats["validated_pages_reused"] = 0
++                if decisions:
++                    selection, = decisions
++                    self.validated.publish(slot, selection, ())
++                    self.packed_stats["validated_pages_reused"] = selection.pages
++            elif decisions:
++                selection, = decisions
++                # All validation and repairs succeeded. Further copies on this
++                # stream are ordered. Upload failures quarantine the whole pool.
++                # Preserve the per-request diagnostics for reused groups.
++                errors.extend(selection.errors)
++                self.packed.publish(slot, selection, errors)
++                self.packed_stats = selection.stats(slot, length)
++                self.packed_stats["packed_repaired_groups"] = len(selection.errors)
++            if not staged:
++                self.routes.publish(req.key)
++                self.owners[slot] = req.key
++            if errors:
++                from .kv_error import emit
++                emit(req.rid, errors)
++            if self._dirty_ends is not None and impl is transfer:
++                self._dirty_ends[req.slot] = length
++                if decisions:
++                    self.packed_stats["clear_page_bound"] = (known + 127) // 128
++            return changed
++
++        if defer_checks:
++            flags, finish = result
++            return flags, lambda bad: finish_import(*finish(bad))
++        return finish_import(*result)
++
++    def size(self, n):
++        self.values["attention_count"] = self.values["local_moe_tokens"] = n * WIDTH
++
++    def bind(self, rows):
++        """Return whether a new mapping was uploaded. A changed mapping requires a drained replay."""
++        if self._upload_failed:
++            raise RuntimeError("Cannot rebind state after a failed upload")
++        if len(rows) > self.capacity:
++            raise ValueError("Duplicate or excess live slots")
++        seen = 0
++        entries = []
++        for req in rows:
++            entry = req.replay_key
++            key = entry[0]
++            _, slot, generation = key
++            if type(slot) is not int or type(generation) is not int:
++                raise TypeError("DSpark state indices and generation must be integers")
++            if not 0 <= slot < self.capacity or generation < 0 or self.owners[slot] != key:
++                raise ValueError("Missing or stale KV owner")
++            bit = 1 << slot
++            if seen & bit:
++                raise ValueError("Duplicate or excess live slots")
++            seen |= bit
++            entries.append(entry)
++        owners = self.routes.prebind(rows)
++        binding = tuple(entries)
++        changed = binding != self._binding
++        if changed:
++            self.routes.require_drained()
++        if changed:
++            previous = self._binding
++            self._binding = None
++            self._upload_tables(binding, previous)
++            self._binding = binding
++        changed = self.routes.bind(owners) or changed
++        self.values["accepted_counts"].zero_()
++        self.size(len(rows))
++        if self._dirty_ends is not None:
++            # Reserve before issue, not on completion. Speculative writes past
++            # rejection and every in-flight launch count, including first step.
++            # A cancelled bind can only overestimate. K5 writes at most six
++            # consecutive positions starting at the old anchor (decode_metadata).
++            for entry in entries:
++                slot = entry[0][1]
++                self._dirty_ends[slot] = min(self.context, self._dirty_ends[slot] + WIDTH)
++        return changed
++
++    def _update_rows(self, binding, previous):
++        """Changing an owner, a slot and a sampling parameter affects different input tables."""
++        tables = self._tables
++        dirty = set()
++        if previous and not binding:
++            # One fill per column on an idle rank, including all draft layers.
++            span = slice(0, len(previous))
++            dirty.update(_SLOT_TABLES)
++            dirty.add("generations")
++            for i, name in enumerate(_SAMPLING):
++                if any(params and params[i] != _NEUTRAL[i] for _, params in previous):
++                    dirty.add(name)
++            for name in dirty:
++                table = tables[name][span] if name in _LONG_TABLES else tables[name]
++                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
++            return dirty, span
++        if previous is None:
++            for name, table in tables.items():
++                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
++            dirty.update(tables)
++        first, last = self.capacity, -1
++        for row, (old, new) in enumerate(zip_longest(previous or (), binding, fillvalue=_EMPTY)):
++            if old == new:
++                continue
++            (_, prior_slot, prior_gen), prior_params = old
++            (_, slot, generation), params = new
++            for name, before, after in zip(_SAMPLING, prior_params or _NEUTRAL, params or _NEUTRAL, strict=True):
++                if before != after:
++                    tables[name][row] = after
++                    dirty.add(name)
++            if prior_gen != generation:
++                dirty.add("generations")
++            if slot != prior_slot or generation != prior_gen:
++                if slot < 0:
++                    tables["slot_ids"][row] = tables["generations"][row] = -1
++                else:
++                    self._step_state.bind_request(self.rank, row, slot=slot, generation=generation)
++            if slot == prior_slot and (not self.routes.pooled or old[0] == new[0]):
++                continue
++            first, last = min(first, row), row
++            dirty.update(_SLOT_TABLES)
++            tables["state_block_table"][row, 0] = slot
++            for name, pages in self._page_tables:
++                if slot < 0:
++                    tables[name][row].fill_(-1)
++                else:
++                    tables[name][row].copy_(pages[slot])
++            tables["draft_table"][:, row].copy_(tables["target_window_table"][row].expand(3, 3))
++        return dirty, slice(None) if previous is None else slice(first, last + 1)
++
++    def _long_table_views(self):
++        # These CPU int32 tables and staging buffers are fixed for the rank's
++        # lifetime. Cache only views, never values or the previous row mapping.
++        return {name: (self._tables[name].numpy(), self._staging[name].numpy())
++                for name in _LONG_TABLES if name in self._staging}
++
++    def _upload_tables(self, binding, previous):
++        dirty, span = self._update_rows(binding, previous)
++        for name, table in self._tables.items():
++            if name not in dirty or name not in self.values:
++                continue
++            dest = self.values[name]
++            pinned = self._staging.get(name)
++            if name in _LONG_TABLES:
++                dest = dest[span]
++                if pinned is not None:
++                    source, target = self._long_views[name]
++                    target[span] = source[span]
++                    dest.copy_(pinned[span], non_blocking=True)
++                    continue
++                table = table[span]
++            if pinned is not None:
++                pinned.copy_(table)
++                dest.copy_(pinned, non_blocking=True)
++            else:
++                dest.copy_(table)
+diff --git a/cases.py b/cases.py
+new file mode 100644
+--- /dev/null
++++ b/cases.py
+@@ -0,0 +1,130 @@
++"""CPU only. Hold the preceding readback at a deterministic barrier."""
++from extra import *
++import sys
++from contextlib import nullcontext
++from pathlib import Path
++assert Path(worker.__file__).resolve().parent==Path(os.environ['EXPECT'])/'wzc_online'
++mode=sys.argv[1]
++class Completion:
++    def record(self,stream):self.recorded=True
++    def synchronize(self):assert self.recorded
++    def query(self):return False
++def setup(q):
++    torch.npu.Stream=object
++    torch.npu.Event=Completion
++    torch.npu.stream=lambda stream:nullcontext()
++    for slot in q.w.online.slots:slot.done.query=lambda:False
++def cached(names,step=0,finished=(),new=()):
++    b=schedule(new,names,finished=finished)
++    b.scheduled_cached_reqs.num_computed_tokens=[256+3*step]*len(names)
++    return b
++def validate(q):
++    assert not q.s.routes.reads and not q.s.routes.private_writer and not q.s.routes.failed
++    for rid,req in q.w.ledger.live.items():
++        assert req.key in q.s.routes.live and q.s.owners[req.slot]==req.key
++    return dict(frames=q.frames,owners=q.s.owners,remaining={r:v.remaining for r,v in q.w.ledger.live.items()},
++                epochs=q.w.ledger.epochs,tables={k:digest(v) for k,v in q.s.values.items()
++                if k in ['slot_ids','generations','native_direct_complete','sampling_seeds','sampling_temperatures','native_c1a_lookup']})
++def one(cap,kind,policy='fixed',num=1):
++    with session(cap) as q:
++        setup(q)
++        w=q.w
++        results=[]
++        def take(p):
++            x=q.take(p)
++            results.append([x.req_ids,x.sampled_token_ids])
++        vacant=kind=='vacant'
++        n=cap-num if vacant else cap
++        orig=['r'+str(i) for i in range(n)]
++        spent=[] if vacant else orig[:num]
++        keep=orig[len(spent):]
++        limit={'shrink':2,'shrink_omit':2,'uncertain':3}.get(kind,1)
++        inp=[q.new(i,256,limit if rid in spent else 60,policy) for i,rid in enumerate(orig)]
++        take(q.fire(schedule(inp)))
++        w._drain()
++        enter,go,waiting=Event(),Event(),Event()
++        def held():
++            enter.set()
++            assert go.wait(20)
++        w.online.slots[w.online.next_slot].done.synchronize=held
++        prev=q.fire(cached(keep if vacant or kind=='placeholder' else orig))
++        assert enter.wait(5)
++        old=w._drain
++        def watched():
++            if w._flight is not None:waiting.set()
++            return old()
++        w._drain=watched
++        arriving=[q.new(n+j,256,44,policy) for j in range(num)] if kind in ('replace','vacant') else []
++        follow=cached(orig if kind=='placeholder' else keep,1,
++               finished=spent if kind in ('finish','replace') else [],new=arriving)
++        if kind=='reorder':
++            follow=cached(list(reversed(keep)),1)
++        if kind=='short':
++            w.ledger.live[keep[0]].remaining=6
++        if kind=='partial':
++            follow=cached(keep[:-1],1)
++        if kind in ('shrink','uncertain'):
++            follow=cached(orig,1)
++        if kind=='copy':
++            follow.kv_cache_block_copies=[(2,3)]
++        if kind=='custom':
++            w.ledger.live[keep[0]].allow_lookahead=False
++        if kind=='trim':
++            follow=cached(orig,1)
++            follow.num_scheduled_tokens[spent[0]]=1
++            follow.total_num_scheduled_tokens-=5
++            follow.scheduled_spec_decode_tokens.pop(spent[0])
++        if kind=='preempt':
++            follow.preempted_req_ids=set(spent)
++        with ThreadPoolExecutor(1) as pool:
++            future=pool.submit(q.fire,follow)
++            try:
++                if not waiting.wait(3):
++                    if future.done():future.result()
++                    raise AssertionError(('not at barrier',kind))
++                before=dict(issued=len(q.frames)-2,reads=len(q.s.routes.reads),writers=len(q.s.routes.private_writer),
++                            shadow=q.s.routes.shadow is not None)
++                eligible=kind in ('omit','placeholder','finish','trim')
++                expected=int(mode=='tuned' and eligible)
++                assert before['issued']==expected and before['reads']==1+expected,(kind,before)
++                assert set(w.ledger.live)==set(orig) and len(q.s.routes.live)==n
++                assert all(q.s.owners[w.ledger.live[r].slot]==w.ledger.live[r].key for r in orig)
++                assert q.s.routes.active==q.frames[1]
++                if kind in ('shrink','shrink_omit','partial','uncertain'):
++                    assert before['shadow']==(mode=='tuned' and kind!='uncertain'),(kind,before)
++                assert not future.done()
++                if vacant or kind=='replace':
++                    expected=num if (not vacant or mode=='tuned' or num==1) else 0
++                    assert before['writers']==expected,(kind,before,expected)
++            finally:go.set()
++            now=future.result(timeout=10)
++        take(prev);take(now)
++        if eligible and mode=='tuned':
++            assert not w._settle_pending
++        w.online.slots[0].done.synchronize=lambda:None
++        w.online.slots[1].done.synchronize=lambda:None
++        tail=[r for r in w.ledger.live if w.ledger.live[r].remaining]
++        end=[r for r in w.ledger.live if r not in tail]
++        for j in range(2):
++            take(q.fire(cached(tail,2+j,finished=end if not j else ())))
++        w._drain()
++        return dict(before=before,outputs=results,**validate(q))
++if __name__=='__main__':
++    Routing.setUpClass()
++    report={}
++    for cap in (5,8):
++        for k in ('omit','placeholder','finish','trim','vacant','replace','reorder','partial','short','preempt','custom','shrink','shrink_omit','uncertain'):
++            for n in ((1,2) if k in ('vacant','replace','finish','trim') else (1,)):
++                for policy in (('fixed','natural') if k in ('omit','placeholder','finish','vacant','replace') else ('fixed',)):
++                    tag=f'{cap}-{k}-{policy}-{n}'
++                    print(tag,flush=True)
++                    report[tag]=one(cap,k,policy,n)
++    Path(mode+'.json').write_text(json.dumps(report))
++    if mode=='tuned':
++        ref=json.loads(Path('ref.json').read_text())
++        counts={}
++        for k,v in report.items():
++            for name in ['frames','owners','epochs','outputs','tables','remaining']:
++                assert json.loads(json.dumps(v[name]))==ref[k][name],(k,name)
++            counts[k]=[ref[k]['before'],v['before']]
++        print('RESULT',json.dumps(counts))
+diff --git a/checks81.py b/checks81.py
+new file mode 100644
+--- /dev/null
++++ b/checks81.py
+@@ -0,0 +1,71 @@
++import os,sys,json,hashlib,ctypes,ast
++from pathlib import Path as P
++import torch,torch_npu,pypto
++from pypto.torch.launch import _load_native
++from simpler_setup.runtime_builder import RuntimeBuilder
++
++from wzc_online import buffers,protocol,transfer_four
++# Full vLLM import probes the accelerator through Triton. Validate the real
++# deployed scheduler AST on CPU. The GraphLocal Worker runs in smoke.py.
++from types import SimpleNamespace
++worker=SimpleNamespace(__file__=str(P('overlay/wzc_online/worker.py').resolve()))
++sched=P(os.environ["D"])/"combo_core/vllm/v1/core/sched/scheduler.py"
++tree=ast.parse(sched.read_text())
++cls,=[n for n in tree.body if getattr(n,'name','')=='Scheduler']
++fn,=[n for n in cls.body if getattr(n,'name','')=='schedule']
++import textwrap
++raw=textwrap.dedent(''.join(sched.read_text().splitlines(True)[fn.lineno-1:fn.end_lineno]))
++assert raw.count('num_new_tokens = min(num_new_tokens, token_budget)')==2
++assert raw.count('    # First, schedule the RUNNING requests.')==1
++assert raw.count('    scheduled_new_reqs: list[Request] = []')==1
++assert hashlib.sha256(sched.read_bytes()).hexdigest() in P('sched_local.py').read_text()
++assert "super(" not in raw and not fn.decorator_list
++print("AST_OK")
++from wzc_online.kv import private_pages
++from types import SimpleNamespace as Obj
++import local_ready
++import host_embed,importlib.util
++assert not os.getenv("TASK_DEVICE") and not torch.npu.is_initialized()
++D=P(os.environ['D'])
++for path,digest in host_embed.ROOTS.items():
++ f=(D/"combo_core" if path.startswith("vllm.") else P(os.environ["U"])/"reverse/plugin")/(path.replace(".","/")+".py")
++ assert hashlib.sha256(f.read_bytes()).hexdigest()==digest,(path,f)
++for module,key in [(worker,'EXPECTED_WORKER'),(buffers,'EXPECTED_BUFFER')]:
++ assert hashlib.sha256(P(module.__file__).read_bytes()).hexdigest()==os.environ[key]
++native=_load_native()
++assert P(native.__file__).is_relative_to(D/'site')
++assert all(callable(getattr(native,key)) for key in ['check_call','borrow_context','bind_context','enqueue','capture_model'])
++lib=RuntimeBuilder('a5').get_binaries('host_build_graph',build=False)
++assert lib.host_path.is_relative_to(D/'site')
++ctypes.CDLL(str(lib.host_path),mode=os.RTLD_LOCAL|os.RTLD_NOW)
++assert not torch.npu.is_initialized()
++if P("arm").read_text().strip()=='1':
++ from wzc_online import early_issue,gap4
++ assert early_issue.ENABLED and early_issue.PREPARE and gap4.WINDOW and gap4.MIXED and gap4._gap4_guard
++assert not torch.npu.is_initialized()
++print('MODULES_OK',native.__file__,lib.host_path,worker.__file__)
++packet=dict(pool_type='private',layout_version=1,physical_block_size=128,window_size=128,allocation_handle=0,blocks_per_allocation=3,num_allocations=2,private_num_blocks=7,draft_write_start=129,confirmed_length=129,bounded_replay_length=0)
++q=protocol.Request('r',0,1,[1]*130,((1,2),(4,),(),()),10,computed=129,private=packet)
++row=Obj(req_id='r')
++batch=Obj(scheduled_new_reqs=[row],preempted_req_ids=set(),finished_req_ids=set(),num_scheduled_tokens={'r':1},private_circle_metadata={'r':packet})
++import threading
++routes=Obj(lock=threading.RLock(),reads=[])
++state=Obj(owners=[None]*8,routes=routes)
++w=Obj(online=Obj(request=state),_local_ready={})
++flag=[False]
++w._local_ready['r']=local_ready.LocalReady(local_ready.layout('r',129,q.blocks,packet),Obj(query=lambda:flag[0]))
++fn=buffers.PendingImport.source
++with local_ready.delivery(w,batch):
++ assert fn(q) is None
++ flag[0]=True
++ assert fn(q)==((1,2),4,0) and local_ready.local_ring(q)==(1,2)
++ for k,v in [('allocation_handle',1),('confirmed_length',128),('draft_write_start',130),('bounded_replay_length',1)]:
++  prev=packet[k];packet[k]=v;assert fn(q) is None;packet[k]=prev
++ routes.reads.append(Obj(pages=[{1}]))
++ assert fn(q) is None
++ routes.reads.clear()
++ state.owners[0]=('old',0,0);assert fn(q) is None
++ state.owners[0]=None
++ q.blocks=((2,1),(4,),(),());assert fn(q) is None
++assert fn(q) is None
++print('LOCAL_LEASE_OK NO_PD')
+diff --git a/cpu_fixture.py b/cpu_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/cpu_fixture.py
+@@ -0,0 +1,97 @@
++"""Host fixture. Real Worker, rank, BatchState, native routes, source conversion, readback."""
++import json, sys, tempfile, threading, unittest, contextlib
++from dataclasses import dataclass
++from pathlib import Path
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++import torch
++from cpu_pools import inputs, worker_for, FAMILIES, LAYERS
++from v1_fixture import request, ModelRunnerOutput as Output, KVConnectorOutput
++from wzc_online.protocol import Ledger
++
++class Native:
++    def execute_model(self,b):
++        assert not b.total_num_scheduled_tokens and not b.num_scheduled_tokens
++        self.receipt=KVConnectorOutput(finished_recving={'receipt'},invalid_block_ids=set())
++        return Output([],{},[],kv_connector_output=self.receipt)
++    def sample_tokens(self,*a):self.phase.append('sample');raise AssertionError
++    def execute_dummy_batch(self):self.phase.append('dummy');raise AssertionError
++
++with patch.dict(sys.modules,{"vllm.v1.outputs":NS(AsyncModelRunnerOutput=object),
++                             "vllm_ascend.worker.worker":NS(NPUWorker=Native)}):
++    from wzc_online.worker import OnlineWorker
++from wzc_online.buffers import BatchState
++from wzc_online.rank import OnlineRank,Readback
++
++class Routing(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        torch.set_num_threads(1)
++        from prepare_v41 import specialize
++        specialize("native_w13")
++
++    def setUp(self):
++        text=dict(model_type="deepseek_v41_text",num_hidden_layers=40,n_routed_experts=16,
++            vocab_size=129280,hidden_size=5120,num_attention_heads=128,max_position_embeddings=1048576,
++            head_dim=512,index_head_dim=128,hc_mult=4,rms_norm_eps=1e-6,
++            kv_source_layer_ids=[2,8,14,20],index_source_layer_ids=[2,8,14,20,24,28,32,36],
++            candidate_source_layer_id=20,compress_ratios=[0]*40)
++        for i in text['index_source_layer_ids']:text['compress_ratios'][i]=2 if i<20 else 1
++        with tempfile.TemporaryDirectory() as model:
++            (Path(model)/'config.json').write_text(json.dumps(dict(model_type='deepseek_v41',text_config=text)))
++            self.state=BatchState(model,None,0,"cpu",{},512,int(__import__("os").environ["SLOTS"]))
++        self.src=inputs(512,64)
++        provider,_=worker_for(self.src)
++        self.cursor=1
++        self.stream=NS(synchronize=self.wait)
++        self.syncs=0
++        self.submit_failed=self.fail_sync=False
++        self.enterContext(patch.object(torch,"npu",NS(current_stream=lambda:self.stream),create=True))
++        self.enterContext(patch('dspark_kernel.rank_local_stage',self.stage))
++        w=self.w=OnlineWorker()
++        w.ledger=Ledger(512,self.state.capacity)
++        w.model_runner,w.vllm_config=provider.model_runner,provider.vllm_config
++        w.phase,w.group,w._status,w._result_group,w._result_status=[],None,None,None,None
++        w._lock,w._gate_counts=threading.Lock(),{}
++        rank=w.online=OnlineRank.__new__(OnlineRank)
++        # The simulated graph supplies token IDs directly, not a language head.
++        self.enterContext(patch("wzc_online.first_sample.finalize"))
++        rank.request=self.state
++        rank.rank=0
++        rank.stream=self.stream
++        rank.capture=False
++        rank.allow_requantize=False
++        rank.slots=[self.ticket(),self.ticket()]
++        rank.next_slot=0
++        rank.verify=lambda:None
++        rank.kernel=NS(submit=None)
++        rank.kv_ready=True
++        self.state.routes.attach(w,self.state.ptrs)
++    def ticket(self):
++        t=Readback.__new__(Readback)
++        t.frame=None;t.probe=None
++        t.counts=torch.zeros_like(self.state.values['accepted_counts'])
++        t.tokens=torch.zeros_like(self.state.values['accepted_ids'])
++        t.prefixes=[(t.counts[:n],t.tokens[:n]) for n in range(self.state.capacity+1)]
++        t.done=NS(synchronize=lambda:None,record=lambda stream:None)
++        t.size=None
++        return t
++    @contextlib.contextmanager
++    def stage(self,*a,**kw):yield
++    def wait(self):
++        self.syncs+=1
++        if self.fail_sync:raise RuntimeError('sync failed')
++    def new(self,rid,n=257,limit=24):
++        r=request(rid,limit)
++        r.prompt_token_ids=[9]*n
++        r.num_computed_tokens=n-1
++        stop=self.cursor+(n+127)//128
++        assert stop<=64
++        ids=list(range(self.cursor,stop))
++        self.cursor=stop
++        for layer in LAYERS:
++            for family in FAMILIES:
++                t,_=self.src[family,layer]
++                self.src[family,layer]=t,ids
++        _,r.block_ids=worker_for(self.src)
++        return r
+diff --git a/cpu_pools.py b/cpu_pools.py
+new file mode 100644
+--- /dev/null
++++ b/cpu_pools.py
+@@ -0,0 +1,63 @@
++import torch
++from types import SimpleNamespace as NS
++FAMILIES = ("compressed_cache_pool","index_cache_pool","index_cache_scale_pool")
++
++
++def native(length, value):
++    blocks = [3,1,4,2][:(length+127)//128]
++    pages = {}
++    def add(key, rows, width):
++        buf = torch.zeros((5, rows, 1, width), dtype=torch.uint8)
++        for n, block in enumerate(blocks):
++            buf[block,:,:,0] = value + n
++        if width in (320, 544):
++            off = 256 if width == 320 else 512
++            buf[:,:,:,off:].view(torch.bfloat16).fill_(1.0)
++        pages[key]=(buf,blocks.copy())
++    for kind, num in (("window",40),("draft",3)):
++        for layer in range(num):
++            add((kind,layer),128,544)
++    for layer in (2,8,14,20):
++        for kind,width in zip(FAMILIES,(320,64,4)):
++            add((kind,layer),128 if layer==20 else 64,width)
++        if layer!=20:
++            ring=torch.arange(32,dtype=torch.float32).view(1,32,1,1).expand(5,32,1,1024)
++            pages["state_cache_pool",layer]=(ring,[3])
++    return pages
++
++
++def worker_for(src):
++    modules, groups, blocks = {},[],[]
++    for (family, idx), (tensor, pages) in src.items():
++        if family=="index_cache_scale_pool":
++            continue
++        prefix="mtp" if family=="draft" else "layers"
++        suffix={"compressed_cache_pool":"long_kv_cache","index_cache_pool":"indexer.k_cache",
++                "state_cache_pool":"compressor.state_cache"}.get(family,"swa_cache")
++        name=f"model.{prefix}.{idx}.self_attn.{suffix}"
++        if family=="index_cache_pool":
++            tensor=(tensor,src["index_cache_scale_pool",idx][0])
++        modules[name]=NS(kv_cache=tensor)
++        groups.append(NS(layer_names=[name]))
++        blocks.append(pages)
++    return NS(model_runner=NS(kv_cache_config=NS(kv_cache_groups=groups)),
++              vllm_config=NS(compilation_config=NS(static_forward_context=modules))), tuple(blocks)
++
++
++
++LAYERS=(2,8,14,20)
++def inputs(n, count):
++    src = native(n, 9)
++    for layer in LAYERS:
++        rows = 128 if layer == 20 else 64
++        width = 58368 if rows == 128 else 65536
++        raw = torch.full((count * width + 128,), 211, dtype=torch.uint8)[64:-64].view(count, width)
++        for name, size, start in zip(FAMILIES, (320, 64, 4), (0, 320, 384), strict=True):
++            x = raw[:, rows * start:rows * (start + size)].view(count, rows, 1, size)
++            x.fill_(13)
++            if size == 320:
++                x[..., 256:].view(torch.bfloat16).fill_(1.0)
++            elif size == 4:
++                x.fill_(127)
++            src[name, layer] = x, []
++    return src
+diff --git a/d16_cli.py b/d16_cli.py
+new file mode 100644
+--- /dev/null
++++ b/d16_cli.py
+@@ -0,0 +1,19 @@
++"""Run the same CLI with a job-private replacement for the HTTP launcher."""
++import importlib.util
++import os
++from pathlib import Path
++import runpy
++import shutil
++import sys
++
++class LocalLauncher:
++    @staticmethod
++    def find_spec(fullname, path=None, target=None):
++        if fullname == 'vllm.entrypoints.launcher':
++            return importlib.util.spec_from_file_location(fullname, Path(os.environ['job'])/'d16_launcher.py')
++
++if __name__ == '__main__':
++    if 'vllm.entrypoints.launcher' in sys.modules:
++        raise RuntimeError('vLLM already initialized')
++    sys.meta_path.insert(0, LocalLauncher)
++    runpy.run_path(shutil.which('vllm'), run_name='__main__')
+diff --git a/d16_drain.py b/d16_drain.py
+new file mode 100644
+--- /dev/null
++++ b/d16_drain.py
+@@ -0,0 +1,86 @@
++"""GraphLocal only. No modification to the installed engine or its error paths."""
++import asyncio
++import hashlib
++import json
++import os
++from pathlib import Path
++
++LAUNCHER = 'caf4c4517a62f05abe5998409de73af70e91d99dfab3819a4b359ba44af0da91'
++ASYNC = '81a0cae6d5da22140f509a59d6c6bb8fc6ee1572da2a2cd793b5830222d18bcc'
++
++def render(launcher, engine):
++    for data, digest in ((launcher, LAUNCHER), (engine, ASYNC)):
++        if hashlib.sha256(data).hexdigest() != digest:
++            raise RuntimeError("Unknown vLLM lifecycle implementation")
++    src = launcher.decode()
++    call = '        await loop.run_in_executor(\n            None, partial(engine_client.shutdown, timeout=timeout)\n        )'
++    if src.count(call) != 1:
++        raise RuntimeError("unexpected shutdown site")
++    before = '''        from d16_drain import quiesce, mark
++        receipt = None
++        try:
++            receipt = await quiesce(engine_client, watchdog_task)
++        except Exception:
++            logger.exception("D16 drain failed")
++'''
++    after = '''
++        if receipt is not None:
++            mark(*receipt, "closed")'''
++    return src.replace(call, before + call + after)
++
++def prepare(core):
++    src = render((core/'entrypoints/launcher.py').read_bytes(),
++                 (core/'v1/engine/async_llm.py').read_bytes())
++    compile(src, 'd16_launcher.py', 'exec')
++    Path('d16_launcher.py').write_bytes(src.encode())
++
++def authorize(root, group, ids):
++    if len(ids)!=8 or group != int((root/'engine.pid').read_text()):
++        raise RuntimeError('Unexpected process group')
++    if not all((root/f'group-5-{i}.idle').is_file() for i in range(8)) or (root/'stop').exists():
++        raise RuntimeError('Incomplete drain')
++    with (root/'drain.ready').open('x') as f:
++        json.dump([group, sorted(ids)], f)
++
++def mark(root, pid, stage):
++    (root/f'drain.{pid}.{stage}').touch(exist_ok=False)
++
++async def quiesce(client, watchdog):
++    root = Path(os.environ['job'])
++    if not (root/'drain.ready').exists():
++        return None  # normal vLLM path on external stop or service failure
++    group, ids = json.loads((root/'drain.ready').read_text())
++    pid = os.getpid()
++    if (group != os.getpgrp() or group != os.getsid(0) or pid not in ids or len(set(ids)) != 8
++            or (root/'stop').exists() or client.errored
++            or client.output_processor.has_unfinished_requests()):
++        raise RuntimeError("No verified idle API")
++    handler = client.output_handler
++    if handler is None or handler.done() or handler.get_loop() is not asyncio.get_running_loop():
++        raise RuntimeError("No live output reader")
++    # is_running becomes false on intentional cancellation. Stop its watchdog
++    # first, without ignoring any already observed engine failure.
++    watchdog.cancel()
++    if not handler.cancel():
++        raise RuntimeError("Reader exited before drain")
++    _, pending = await asyncio.wait([handler, watchdog], timeout=2)
++    if pending or not handler.cancelled() or not watchdog.cancelled():
++        raise RuntimeError("Unable to quiesce idle reader")
++    if client.engine_core.resources.engine_dead or client.output_processor.has_unfinished_requests():
++        raise RuntimeError("Engine failure or late arrivals during drain")
++    mark(root, pid, 'idle')
++    deadline = asyncio.get_running_loop().time()+3
++    while not all((root/f'drain.{i}.idle').exists() for i in ids):
++        if (root/'stop').exists() or asyncio.get_running_loop().time() >= deadline:
++            raise TimeoutError("Incomplete API reader barrier")
++        await asyncio.sleep(.01)
++    if client.output_processor.has_unfinished_requests():
++        raise RuntimeError("Request during shutdown")
++    return root, pid
++
++def check_closed(root, ids):
++    if not all((root/f'drain.{i}.{stage}').is_file() for i in ids for stage in ('idle','closed')):
++        raise RuntimeError("Missing clean API receipts")
++    raw = (root/'engine.log').read_bytes()
++    if any(b in raw for b in (b'EngineDeadError', b'Traceback (most recent call last)', b'output_handler failed')):
++        raise RuntimeError('Engine log rejected')
+diff --git a/d16_state.py b/d16_state.py
+new file mode 100644
+--- /dev/null
++++ b/d16_state.py
+@@ -0,0 +1,97 @@
++"""Local D16 test adapter. No new model input, no synthetic requests."""
++import hashlib
++from pathlib import Path
++
++POOLS = ("mtp_token_ids_pool","mtp_confidence_pool","mtp_logprobs_index_pool","mtp_logprobs_pool")
++
++def refresh(state, rows):
++    # The production init resets tokens/meta and draft KV but not the five
++    # compact proposal rows attached to a recycled physical slot. Restore
++    # just those rows from the same immutable host defaults as cold start.
++    arriving = [r for r in rows if not r.bound]
++    if not arriving:
++        return
++    slots = [r.slot for r in rows]
++    if len(set(slots)) != len(slots) or any(not 0 <= s < 16 for s in slots):
++        raise RuntimeError("Invalid handoff slots")
++    with state.routes.lock:
++        if state.routes.reads or any(state.owners[r.slot] is not None for r in arriving):
++            raise RuntimeError("Attempted proposal reset before retirement")
++    for r in arriving:
++        span = slice(5*(r.slot+1), 5*(r.slot+2))
++        for name in POOLS:
++            src=state.resources.state[name][state.rank,span]
++            dst=state.values[name][span]
++            if src.shape != dst.shape or len(src)!=5 or src.dtype!=dst.dtype:
++                raise RuntimeError("D16 proposal ABI changed")
++            dst.copy_(src)
++
++def snapshot(t):
++    return hashlib.sha256(t.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:24]
++
++def verify_bind(state,rows):
++    binding=tuple(req.replay_key for req in rows)
++    if binding!=state._binding or tuple(req.key for req in rows)!=state.routes.active:
++        raise RuntimeError("Stale D16 owner vector")
++    n=len(rows)
++    for name in ('slot_ids','generations','sampling_seeds','sampling_temperatures','sampling_top_ps'):
++        if snapshot(state.values[name][:n])!=snapshot(state._tables[name][:n]):
++            raise RuntimeError("Stale device "+name)
++    for i,req in enumerate(rows):
++        h=state._tables
++        params=req.replay_key[1]
++        if (int(h['slot_ids'][i])!=req.slot or int(h['generations'][i])!=req.generation
++            or (params is not None and int(h['sampling_seeds'][i])!=params[2])):
++            raise RuntimeError("Bad D16 row identity")
++    return binding
++
++def install(worker,audit):
++    """Check device-visible controls on ownership changes only. Fingerprint
++    first and follow-up logits inside the existing rank stage before reuse.
++    This instrumented harness is for correctness, never a throughput baseline.
++    """
++    online=worker.online
++    state=online.request
++    original=online.bind
++    launch=online._launch
++    last=None
++    watch=0
++    remaining={}
++    def verify_rows(rows):
++        nonlocal last,watch
++        if getattr(worker,"_transition_guard",False) and online._first_rows:
++            from prefix_guard import check_new
++            check_new(state,rows)
++            if tuple(online._first_rows)!=tuple((i,r.slot,r.temperature,r.seed) for i,r in enumerate(rows) if not r.bound):
++                raise RuntimeError("Incorrect first sampling row")
++        if state._binding!=last:
++            last=verify_bind(state,rows)
++            watch=2
++    worker._verify_after_upload=verify_rows
++    def bind(rows,wait=True):
++        bound=original(rows,wait=wait)
++        # An import can deliberately defer wait_upload to _bind_rows.finally.
++        # Check arriving rows only after that wait, including early imports.
++        if not getattr(worker,"_transition_guard",False) or not online._first_rows:
++            verify_rows(rows)
++        return bound
++    def checked_launch(n,slot,graph):
++        nonlocal watch
++        ticket=launch(n,slot,graph)
++        if getattr(worker,"_transition_guard",False) and n:
++            # Track by owner, not by time since the last unrelated admission.
++            from prefix_guard import observe
++            observe(remaining,worker,last,n,audit)
++        if watch and n:
++            watch-=1
++            v=state.values
++            # Consecutive positions of an unchanged request are comparable
++            # even if physical row numbers change. Never record prompt text.
++            x=v['sample_logits_buf'][:6*n:6].contiguous().cpu()
++            for i,((rid,s,g),params) in enumerate(last):
++                audit('d16_transition',key=hashlib.sha256(rid.encode()).hexdigest()[:20],
++                      wave=worker._wave_id,rank=state.rank,row=i,slot=s,generation=g,
++                      live=n,seed=params[2] if params else None,logits=snapshot(x[i]))
++        return ticket
++    online.bind=bind
++    online._launch=checked_launch
+diff --git a/extra.py b/extra.py
+new file mode 100644
+--- /dev/null
++++ b/extra.py
+@@ -0,0 +1,250 @@
++"""CPU Worker checks. Only model compute, native endpoint and streams are test doubles."""
++import os,hashlib,json
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import contextmanager
++from threading import Event
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++import torch
++from cpu_fixture import Routing
++from v1_fixture import schedule
++from wzc_online import worker,transfer_four as transfer
++from wzc_online._wire_ids import pack
++from wzc_online.protocol import WirePrompt,VOCAB
++assert not os.getenv('TASK_DEVICE') and os.getenv('ASCEND_RT_VISIBLE_DEVICES')=='-1'
++optimized=hasattr(transfer,'collect_flags')
++
++def digest(x):
++    return hashlib.sha256(x.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
++
++@contextmanager
++def session(cap):
++    os.environ['SLOTS']=str(cap)
++    f=Routing()
++    f.setUp()
++    w=f.w
++    state=w.online.request
++    w._post_vote=False
++    w._pool=ThreadPoolExecutor(1)
++    w.online.capture=True
++    w.online.capacity=cap
++    events=[]
++    frames=[]
++    def graph():
++        v=state.values
++        live=state.routes.active
++        frames.append(live)
++        for i,(rid,s,g) in enumerate(live):
++            r=w.ledger.live[rid]
++            assert r.key==(rid,s,g)
++            assert v['slot_ids'][i]==s
++            count=1 if not r.bound else 3
++            v['accepted_counts'][i]=count
++            v['accepted_ids'][i,:3]=torch.tensor([77,2,79],dtype=v['accepted_ids'].dtype)
++            v['state_meta'][s,4]=0
++            v['state_meta'][s,2:4]+=count
++    w.online.graphs=[NS(replay=graph) for _ in range(cap+1)]
++    def new(i,n=256,limit=42,policy='fixed'):
++        q=f.new('r'+str(i),n,limit)
++        q.prompt_token_ids=WirePrompt(pack(q.prompt_token_ids,VOCAB))
++        q.sampling_params=NS(temperature=.3,top_p=.95,seed=200+i,ignore_eos=policy=='fixed',
++                              eos_token_id=2,max_tokens=limit,stop_token_ids=[12] if policy=='custom' else None)
++        return q
++    def fire(b):
++        w.execute_model(b)
++        return w.sample_tokens(None)
++    def take(p):
++        return p.get_output() if hasattr(p,'get_output') else p
++    try:
++        with patch.object(worker,'audit',lambda name,**kw:events.append((name,kw))):
++            yield NS(w=w,s=state,f=f,events=events,frames=frames,new=new,fire=fire,take=take)
++    finally:
++        w._pool.shutdown()
++        f.doCleanups()
++
++def count_import(cap,lengths,repair=False):
++    with session(cap) as q:
++        hits=[]
++        calls=[]
++        fixes=[]
++        cpu=torch.Tensor.cpu
++        enc=transfer.encode_compressed
++        real=transfer.repair_compressed
++        def track(x,*a,**kw):
++            if x.dtype==torch.bool:hits.append(x.numel())
++            return cpu(x,*a,**kw)
++        def encode(x):
++            calls.append(len(x))
++            return enc(x)
++        def fix(raw,dst,bad,**kw):
++            fixes.append([kw['layer'],kw['start_row'],bad.tolist()])
++            return real(raw,dst,bad,**kw)
++        batch=[q.new(i,n) for i,n in enumerate(lengths)]
++        if repair:
++            # A zero scale is legal only when its group is entirely zero.
++            w=q.f.src['window',39][0][1,12,0]
++            w[:32].zero_()
++            w[512:514].zero_()
++        for layer in (2,8,14,20):
++            raw,_=q.f.src['compressed_cache_pool',layer]
++            for page in range(1,len(raw)):
++                raw[page,:,:,0]=page+layer
++            if repair:
++                # Inject a valid BF16 scale that needs the original CPU repair.
++                for b in batch:
++                    if len(b.prompt_token_ids)==256:
++                        page=b.block_ids[-1][1]
++                        raw[page,2,0,256:258].view(torch.bfloat16).fill_(1.0625)
++        q.w.online.allow_requantize=repair
++        with patch.object(torch.Tensor,'cpu',track),patch.object(transfer,'encode_compressed',encode),patch.object(transfer,'repair_compressed',fix):
++            result=q.take(q.fire(schedule(batch)))
++            q.w._drain()
++        assert len(q.frames)==1 and len(result.req_ids)==len(batch)
++        if repair:
++            windows=transfer._window_layers(q.s.values,q.s.plan,40)
++            assert windows[39][4,12,0,512].item()==127
++        assert len(hits)==(1 if optimized else len(batch)),hits
++        assert sum(calls)==sum(3*((n-1)%128//2)+(n-1)%128 for n in lengths)
++        if optimized:
++            assert len(calls)==sum((n-1)%128>0 for n in lengths)
++        if repair:assert len(fixes)==4,fixes
++        pools=['window_cache_pool','compressed_cache_pool','index_cache_pool','index_cache_scale_pool',
++               'state_cache_pool','native_direct_complete','native_c1a_lookup','slot_ids','state_meta']
++        pools+=['native_history_'+str(i) for i in (2,8,14,20)]
++        snap={k:digest(q.s.values[k]) for k in pools}
++        return dict(rows=len(batch),checks=len(hits),masks=sum(hits),encode=len(calls),raw=sum(calls),
++                    repair=fixes,sha=snap,outputs=result.sampled_token_ids)
++
++def fault(kind):
++    with session(5) as q:
++        batch=[q.new(i) for i in range(3)]
++        last=batch[-1]
++        if kind=='window':
++            w=q.f.src['window',39][0][1,12,0]
++            w[:32].fill_(1)
++            w[512:514].zero_()
++        elif kind=='scale':
++            raw,_=q.f.src['compressed_cache_pool',20]
++            raw[last.block_ids[-1][0],0,0,256:258].view(torch.bfloat16).fill_(-1)
++        elif kind=='page':
++            last.block_ids[-1][1]=last.block_ids[-1][0]
++        else:
++            raw,_=q.f.src['compressed_cache_pool',14]
++            raw[last.block_ids[-1][1],3,0,256:258].view(torch.bfloat16).fill_(1.0625)
++        try:q.fire(schedule(batch))
++        except (ValueError,RuntimeError,AssertionError) as e:
++            assert q.s.routes.failed and not q.frames
++            if optimized:assert not q.s.routes.live and not any(q.s.owners),q.s.routes.live
++            return type(e).__name__+': '+str(e)[:110]
++        raise AssertionError(kind)
++
++def terminal(cap,policy,remaining,spent,fail=False,width=6):
++    with session(cap) as q:
++        w=q.w
++        group=[q.new(0,256,remaining+1,policy)]
++        if spent:group.append(q.new(1,256,1))
++        q.take(q.fire(schedule(group)))
++        w._drain()
++        b=schedule([],['r0'],width=width)
++        if width==1:b.scheduled_spec_decode_tokens.clear()
++        b.scheduled_cached_reqs.num_computed_tokens=[256]
++        ready,go=Event(),Event()
++        allow=optimized and policy in ('natural','fixed') and remaining<12
++        # A delayed result must never let a replacement publish a slot early.
++        def barrier():
++            ready.set()
++            if allow:assert go.wait(10)
++            if fail:raise RuntimeError('injected result fault')
++        w.online.slots[w.online.next_slot].done.synchronize=barrier
++        try:
++            result=q.fire(b)
++            assert ready.wait(3)
++            if allow:
++                assert isinstance(result,worker.DeferredTokens) and w._settle_pending
++                assert len(q.s.routes.reads)==1 and w.ledger.live['r0'].remaining==remaining
++                follow=schedule([q.new(3)],finished=[x.req_id for x in group])
++                waiting=Event()
++                original=w._drain
++                def drain():
++                    waiting.set()
++                    return original()
++                w._drain=drain
++                with ThreadPoolExecutor(1) as t:
++                    fut=t.submit(q.fire,follow)
++                    try:
++                        assert waiting.wait(4) and not fut.done()
++                        assert len(q.frames)==2 and set(w.ledger.live)=={x.req_id for x in group}
++                    finally:go.set()
++                    if fail:
++                        try:fut.result(timeout=5)
++                        except RuntimeError as e:assert 'injected' in str(e)
++                        else:raise AssertionError('result error not propagated')
++                        assert q.s.routes.failed and len(q.frames)==2
++                        assert w.ledger.live['r0'].remaining==remaining
++                        return 'quarantined'
++                    q.take(fut.result(timeout=5))
++            else:
++                assert not isinstance(result,worker.DeferredTokens)
++                follow=schedule([q.new(3)],finished=[x.req_id for x in group])
++                q.take(q.fire(follow))
++            out=q.take(result)
++            assert out.sampled_token_ids==[[77,2,79][:remaining]],out.sampled_token_ids
++            w._drain()
++            assert w.ledger.live['r3'].generation==2
++            return 'deferred' if allow else 'sync'
++        finally:go.set()
++
++def idle_admit(cap,rows,deny):
++    with session(cap) as q,patch.object(worker,'_EMPTY_ADMIT',True),patch.object(worker,'_EMPTY_POLL',True):
++        w=q.w
++        entered,go,draining,receipt=Event(),Event(),Event(),Event()
++        def barrier():
++            entered.set()
++            assert go.wait(10)
++        w.online.slots[w.online.next_slot].done.synchronize=barrier
++        try:
++            w.execute_dummy_batch()
++            assert entered.wait(5)
++            b=schedule([q.new(i) for i in range(rows)])
++            if deny:b.new_block_ids_to_zero=[47]
++            original=w._drain
++            poll=w._poll
++            def drain():
++                draining.set()
++                return original()
++            def observe(a):
++                x=poll(a)
++                receipt.set()
++                return x
++            w._drain=drain
++            w._poll=observe
++            with ThreadPoolExecutor(1) as t:
++                f=t.submit(q.fire,b)
++                try:
++                    assert draining.wait(4) and not f.done()
++                    early=receipt.is_set()
++                    assert early==((optimized or rows==1) and not deny)
++                    assert len(q.frames)==1 and len(q.s.routes.reads)==1
++                    assert not q.s.routes.live and not q.s.routes.pending and not any(q.s.owners)
++                finally:go.set()
++                q.take(f.result(timeout=6))
++            w._drain()
++            assert len(q.frames)==2 and not q.s.routes.reads
++            return early
++        finally:go.set()
++
++def run_extra():
++    data={}
++    for cap in (5,8):
++        data['batch'+str(cap)]=count_import(cap,[256,129,130,257,384,192,128,7][:cap])
++    data['single']=count_import(5,[256])
++    data['repair']=count_import(5,[129,256,257],True)
++    data['faults']={x:fault(x) for x in ('page','scale','repair','window')}
++    data['tail']=[terminal(c,p,n,b) for c in (5,8) for p,n,b in
++         [('natural',1,False),('natural',6,True),('natural',7,False),('natural',11,True),('custom',4,False)]]
++    data['partial']=[terminal(cap,policy,n,spent,width=n)
++                     for cap in (5,8) for policy in ('fixed','natural')
++                     for n,spent in ((1,False),(2,True),(5,True))]
++    data['idle']=[idle_admit(cap,n,deny) for cap in (5,8) for n,deny in ((1,False),(cap,False),(cap,True))]
++    if optimized:data['failure']=terminal(5,'natural',5,False,True)
++    return data
+diff --git a/host_embed.py b/host_embed.py
+new file mode 100644
+--- /dev/null
++++ b/host_embed.py
+@@ -0,0 +1,99 @@
++"""Single-host D72H runner initialization. No model or sampling methods are replaced."""
++from contextlib import contextmanager
++from pathlib import Path
++from threading import get_ident
++import hashlib
++import sys
++import time
++import os
++import json
++import re
++
++ROOTS = {
++    "vllm.v1.worker.gpu_model_runner": "993f2c926012241bcb8cc7f568c8e82968e4d81ca125641c831ecf501aac02ac",
++    "vllm.v1.utils": "550156cc5256696d5615769c63c9912c6edbdb02e167dc961a7802f2c8da0036",
++    "vllm_ascend.worker.model_runner_v1": "813caf4e08e8b1e512cfd57fa3b1ed44638941f37d8261750eae2209e231e35e",
++    "vllm_ascend.worker.worker": "8e8c76df9eda05a21c76515ddf3bc45f278412ab794116975408ae55012010d4",
++}
++
++def snapshot(stage, rank):
++    stats = dict(stage=stage, rank=rank, pid=os.getpid(), wall_ns=time.time_ns())
++    try:
++        for path in [Path('/proc/meminfo'), Path('/proc/self/status'), *sorted(Path('/sys/devices/system/node').glob('node[0-9]*/meminfo'))]:
++            tag = path.parent.name
++            for k,v in re.findall(r'(MemAvailable|MemFree|Shmem|Unevictable|VmRSS|VmPin|VmLck|Mems_allowed_list|Cpus_allowed_list):\s*([0-9,-]+)',path.read_text()):
++                stats[tag+'_'+k]=v
++        stats['normal_free_blocks']=[s.split('Normal')[-1].split() for s in Path('/proc/buddyinfo').read_text().splitlines() if 'Normal' in s]
++        for line in Path('/proc/self/cgroup').read_text().splitlines():
++            _,ctrl,base=line.split(':',2)
++            if ctrl=='memory':
++                for k in ('usage_in_bytes','limit_in_bytes','failcnt'):
++                    f=Path('/sys/fs/cgroup/memory')/base.lstrip('/')/('memory.'+k)
++                    if f.is_file():stats['cg_'+k]=int(f.read_text())
++    except (OSError,ValueError) as exc:
++        stats['partial']=type(exc).__name__
++    print('D72H_MEM '+json.dumps(stats,separators=(',',':')),flush=True)
++
++@contextmanager
++def embedded_host(runner, factory, dtype, rank, audit):
++    """Only intercept the exact GPUModelRunner constructor line on this thread."""
++    if '_make_buffer' in vars(runner):
++        raise RuntimeError('Runner has a separate allocation contract')
++    make=runner._make_buffer
++    tid=get_ident()
++    selected=[]
++    def dispatch(self,*size,dtype,numpy=True):
++        caller=sys._getframe(1)
++        site=(caller.f_code.co_name,caller.f_lineno,Path(caller.f_code.co_filename).name)
++        del caller
++        if get_ident()!=tid or site!=('__init__',798,'gpu_model_runner.py'):
++            return make(self,*size,dtype=dtype,numpy=numpy)
++        if (selected or tuple(size)!=(2048,5120) or self.max_num_tokens!=size[0]
++                or self.inputs_embeds_size!=size[1] or self.dtype!=dtype or dtype!=expected
++                or numpy is not False or self.enable_prompt_embeds or hasattr(self,'inputs_embeds')):
++            raise RuntimeError('Unexpected embedding host allocation')
++        snapshot('embed_before',rank)
++        buf=factory(*size,dtype=dtype,device=self.device,with_numpy=False,pin_memory=False)
++        if (buf.cpu.device.type!='cpu' or buf.cpu.dtype!=dtype or tuple(buf.cpu.shape)!=tuple(size)
++                or buf.gpu.dtype!=dtype or tuple(buf.gpu.shape)!=tuple(size) or buf.gpu.device.type!=self.device.type
++                or (self.device.index is not None and buf.gpu.device.index!=self.device.index)):
++            raise RuntimeError('Embedding buffer mismatch')
++        selected.append(buf)
++        audit('d72h_embed',rank=rank,host_bytes=buf.cpu.nbytes,pin_memory=False,device=str(buf.gpu.device))
++        return buf
++    expected=dtype
++    runner._make_buffer=dispatch
++    try:
++        yield selected
++        if len(selected)!=1:
++            raise RuntimeError('Embedding buffer not seen')
++    finally:
++        if runner._make_buffer is dispatch:
++            del runner._make_buffer
++        if runner._make_buffer is not make:
++            raise RuntimeError('Runner allocation hook changed')
++
++def initialize(worker,original,rank,audit):
++    import torch
++    from vllm.v1.utils import CpuGpuBuffer
++    from vllm_ascend.worker.worker import NPUModelRunner
++    if (os.environ.get('PD_HOST_EMBED')!='1' or worker.vllm_config.model_config.enable_prompt_embeds
++            or type(worker).__name__!='GraphLocal'):
++        raise RuntimeError('D72H only supports this standalone token-ID workload')
++    for key,want in ROOTS.items():
++        mod=sys.modules[key]
++        if hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()!=want:
++            raise RuntimeError('Unexpected implementation '+key)
++    if NPUModelRunner is not sys.modules['vllm_ascend.worker.model_runner_v1'].NPUModelRunner:
++        raise RuntimeError('Changed NPU runner')
++    snapshot('init',rank)
++    try:
++        with embedded_host(NPUModelRunner,CpuGpuBuffer,torch.bfloat16,rank,audit) as chosen:
++            result=original()
++        if worker.model_runner.inputs_embeds is not chosen[0]:
++            raise RuntimeError('Wrong embedding owner')
++    except BaseException:
++        snapshot('init_error',rank)
++        raise
++    snapshot('init_ok',rank)
++    return result
+diff --git a/local_ready.py b/local_ready.py
+new file mode 100644
+--- /dev/null
++++ b/local_ready.py
+@@ -0,0 +1,109 @@
++"""Standalone D adapter only. Never synthesize a Mooncake credential."""
++from dataclasses import dataclass
++import torch
++
++def layout(rid, length, blocks, packet):
++    if (not packet or 'pd_ready_import' in packet or length <= 0 or len(blocks) != 4
++            or packet.get('pool_type') != 'private' or packet.get('layout_version') != 1
++            or packet.get('window_size') != 128 or packet.get('physical_block_size') != 128
++            or not blocks[1]):
++        return None
++    handle = packet.get('allocation_handle')
++    width = packet.get('blocks_per_allocation')
++    count = packet.get('num_allocations')
++    if (any(type(x) is not int for x in (handle, width, count)) or width < 2
++            or not 0 <= handle < count or packet.get('private_num_blocks') != 1 + count * width):
++        return None
++    size = (length + 127) // 128
++    pages, state = tuple(blocks[0][:size]), blocks[1][0]
++    if (len(pages) != size or len(set(pages)) != size or state in pages
++            or any(type(p) is not int or p < 1 for p in (*pages, state))):
++        return None
++    return (rid, length, handle, width, count, pages, state)
++
++@dataclass(frozen=True)
++class LocalReady:
++    signature: tuple
++    event: object
++
++    def source(self, req):
++        packet = req.private or {}
++        if (not self.event.query() or req.bound or len(req.prompt) != req.computed + 1
++                or packet.get('confirmed_length') != req.computed
++                or packet.get('bounded_replay_length') != 0
++                or packet.get('draft_write_start') != req.computed
++                or layout(req.rid, req.computed, req.blocks, packet) != self.signature):
++            return None
++        pages, state = self.signature[-2:]
++        return pages, state, 0
++
++def invalidate(receipts, batch):
++    if (batch.preempted_req_ids or getattr(batch, 'kv_cache_block_copies', None)
++            or getattr(batch, 'new_block_ids_to_zero', None)):
++        receipts.clear()
++    for rid in batch.finished_req_ids:
++        receipts.pop(rid, None)
++    for row in batch.scheduled_new_reqs:
++        receipts.pop(row.req_id, None)
++
++def record(receipts, batch, local, waiting, stream):
++    if torch.npu.current_stream() != stream:
++        return
++    packets = getattr(batch, 'private_circle_metadata', None) or {}
++    done = None
++    for rid, width in local.num_scheduled_tokens.items():
++        receipts.pop(rid, None)
++        request = waiting[rid]
++        n = len(request.prompt_token_ids) - 1
++        if request.num_computed_tokens + width != n:
++            continue
++        sig = layout(rid, n, request.block_ids, packets.get(rid))
++        if sig is not None:
++            if done is None:
++                done = torch.npu.Event()
++                done.record(stream)
++            receipts[rid] = LocalReady(sig, done)
++
++# GraphLocal harness only. A local event never constitutes a network receipt.
++from contextvars import ContextVar
++from contextlib import contextmanager
++_context=ContextVar("active_local_delivery",default=None)
++
++@contextmanager
++def delivery(worker,batch):
++    scoped={}
++    if (batch is not None and not batch.preempted_req_ids
++        and len(batch.scheduled_new_reqs)==1
++        and not getattr(batch,'new_block_ids_to_zero',None)
++        and not getattr(batch,'kv_cache_block_copies',None)):
++        row=batch.scheduled_new_reqs[0]
++        rid=row.req_id
++        rec=worker._local_ready.get(rid)
++        if rec is not None and rid in batch.num_scheduled_tokens and rid not in batch.finished_req_ids:
++            if 'pd_ready_import' in ((getattr(batch,'private_circle_metadata',None) or {}).get(rid) or {}):
++                raise RuntimeError('External transfer on a local-only harness')
++            scoped[rid]=rec
++    token=_context.set((worker,scoped))
++    try:yield
++    finally:_context.reset(token)
++
++def confirmed(req):
++    env=_context.get()
++    if env is None:return None
++    worker,scoped=env
++    rec=scoped.get(req.rid)
++    if rec is None or worker._local_ready.get(req.rid) is not rec:return None
++    proof=rec.source(req)
++    if proof is None:return None
++    pages,state,_=proof
++    pool=worker.online.request
++    if pool.owners[req.slot] not in (None,req.key):return None
++    with pool.routes.lock:
++        for ticket in pool.routes.reads:
++            if any(not p.isdisjoint((*pages,state)) for p in ticket.pages):return None
++    return proof
++
++def local_ring(req):
++    if confirmed(req) is None:raise RuntimeError("Local N-1 lease no longer valid")
++    from wzc_online.kv import private_pages
++    return tuple(private_pages(req.private,len(req.prompt),req.private['private_num_blocks']))
+diff --git a/mix_policy.py b/mix_policy.py
+new file mode 100644
+--- /dev/null
++++ b/mix_policy.py
+@@ -0,0 +1,49 @@
++"""Standalone D5 only. Use vLLM's synchronized DP cadence, never a per-rank clock."""
++import json,os
++from pathlib import Path
++def align_start(s,throttle):
++    if not throttle or not s.waiting or s.skipped_waiting or not s.running:return False
++    if len(s.running)>=s.max_num_running_reqs or s.num_waiting_for_streaming_input:return False
++    head=s.waiting.peek_request()
++    if (head.status.name!='WAITING' or head.num_computed_tokens or head.num_preemptions
++            or head.num_prompt_tokens<=1 or getattr(head,'resumable',False)):return False
++    # No change for live native chunks or first PyPTO anchors. Never skip a
++    # scheduled continuation, reserve speculative rows or mutate the queue.
++    for r in s.running:
++        if (r.num_computed_tokens<r.num_prompt_tokens or r.is_prefill_chunk
++            or r.next_decode_eligible_step>s.current_step
++            or r.num_tokens_with_spec+r.num_output_placeholders<=r.num_computed_tokens
++            or (r.num_output_placeholders and
++                r.num_computed_tokens+2-r.num_output_placeholders>=r.num_prompt_tokens+r.max_tokens)):
++            return False
++    return True
++
++def add_interval(path):
++    from pathlib import Path
++    path=Path(path);s=path.read_text()
++    key='  --async-scheduling '
++    if s.count(key)!=1:raise ValueError('unexpected D5 CLI')
++    path.write_text(s.replace(key,'  --prefill-schedule-interval "${V41_LOCAL_INTERVAL:-1}" '+chr(92)+chr(10)+key))
++
++def warm_groups():
++    for j,n in enumerate((97,1537)):
++        yield [(r,'warm',9000+j,n,8) for r in range(8)]
++
++def payload(item):
++    r,kind,i,n,limit=item
++    if kind!='warm' or i<9000:return Path(f'{kind}-{r}-{i}.req').read_bytes()
++    if not any(item in grp for grp in warm_groups()):raise ValueError(item)
++    # Different salts, no shared prefix hits, no reuse of evaluation prompts.
++    obj=json.loads(Path(f'warm-{r}-0.req').read_bytes())
++    obj.update(prompt=[1000+(i*73+r*1237+j*797)%50000 for j in range(n)],max_tokens=limit,
++               seed=910000+8*i+r,cache_salt=f'mix52-warm-{i}-{r}')
++    return json.dumps(obj,separators=(',',':')).encode()
++
++def preheat(drain,send,say):
++    if os.getenv('V41_LOCAL_WARM','0')=='0':return
++    if os.getenv('V41_LOCAL_WARM')!='1':raise ValueError('bad local warm mode')
++    import time
++    t=time.monotonic()
++    for group in warm_groups():
++        drain(send(group))
++        say('local warm complete',group[0][3]-1,round(time.monotonic()-t,3))
+diff --git a/ordered_input.py b/ordered_input.py
+new file mode 100644
+--- /dev/null
++++ b/ordered_input.py
+@@ -0,0 +1,107 @@
++"""Single-host A/B driver only. No change to token choice, budget, or active requests."""
++import hashlib,json,os,queue,re,time
++from pathlib import Path
++from functools import wraps
++
++def request_key(request):
++    match=re.fullmatch(r'cmpl-((?:prime|warm|base)-\d+-\d+)-0(?:-[a-f0-9]{8})?',request.request_id)
++    if not match:raise ValueError('Unrecognized diagnostic request')
++    return match[1]
++
++def groups(plan,rank,clients):
++    blocks=[]
++    for kind in ('warm','prime','base'):
++        rows=[(f'{kind}-{rank}-{q[2]}',7100+i,q[3],q[4]) for i,q in enumerate(plan) if q[:2]==[rank,kind]]
++        if kind=='base':rows=rows[:clients]
++        if not rows:raise ValueError('Empty group')
++        blocks.append(rows)
++    return blocks[:2]+[[(f'warm-{rank}-{9000+j}',910000+8*(9000+j)+rank,n,8)] for j,n in enumerate((97,1537))]+blocks[2:]
++
++def check(request,expected):
++    k,seed,length,limit=expected
++    p=request.sampling_params
++    if (request_key(request)!=k or p.seed!=seed or p.max_tokens!=limit or request.num_prompt_tokens!=length
++            or p.ignore_eos or p.temperature!=1 or p.top_p!=1):
++        raise ValueError(('Changed request contract',k,request_key(request),p.seed,request.num_prompt_tokens))
++
++def arrange(waiting,expected):
++    # Only a new group in an idle test engine. Never resequence live generation.
++    by_key={request_key(r):r for r in waiting}
++    if len(waiting)!=len(expected) or set(by_key)!={x[0] for x in expected}:
++        raise ValueError('Unexpected, missing or duplicate admission')
++    ordered=[by_key[x[0]] for x in expected]
++    for r,x in zip(ordered,expected,strict=True):check(r,x)
++    waiting.clear()
++    for r in ordered:waiting.add_request(r)
++
++def install(scheduler,rank):
++    import vllm.v1.engine.core as core
++    if hashlib.sha256(Path(core.__file__).read_bytes()).hexdigest()!='6fdd067f54e5d42c57ff413e292685f5bdf6f343498d85c9262567f1eb746916':
++        raise RuntimeError('Unverified DP engine')
++    cls=core.DPEngineCoreProc
++    root=Path(os.environ['job'])
++    plan=json.loads((root/'plan.json').read_bytes())
++    hook(cls,scheduler,rank,root,plan)
++
++def hook(cls,scheduler,rank,root,plan):
++    starts=groups(plan,rank,18)
++    by_key={q[0]:q for q in groups(plan,rank,len(plan))[-1]}
++    original=cls._process_input_queue
++    if getattr(original,'ordered_test',False):raise RuntimeError('Repeated DP hook')
++    stage=closed=0
++    @wraps(original)
++    def receive(engine):
++        nonlocal stage,closed
++        if engine.scheduler is not scheduler:
++            return original(engine)
++        if stage>closed and engine.step_counter==0 and not engine.engines_running and not engine.has_work():
++            (root/f'group-{stage}-{rank}.idle').touch(exist_ok=False)
++            closed=stage
++        original(engine)
++        if not engine.is_running():return
++        if stage<len(starts) and engine.step_counter==0 and (engine.engines_running or scheduler.waiting):
++            if scheduler.running or scheduler.skipped_waiting or engine.batch_queue or stage!=closed:
++                raise RuntimeError('Expected clean group boundary')
++            expected=starts[stage]
++            end=time.monotonic()+25
++            while len(scheduler.waiting)<len(expected):
++                if not engine.is_running():return
++                if time.monotonic()>end:raise TimeoutError(('missing initial arrivals',stage,rank))
++                try:item=engine.input_queue.get(timeout=.05)
++                except queue.Empty:continue
++                engine._handle_client_request(*item)
++            arrange(scheduler.waiting,expected)
++            stage+=1
++            print('D16_GROUP',rank,stage,[x[0] for x in expected],flush=True)
++        elif stage==len(starts) and scheduler.waiting:
++            # Do not change the FCFS order of refills.
++            for r in scheduler.waiting:
++                check(r,by_key[request_key(r)])
++    receive.ordered_test=True
++    cls._process_input_queue=receive
++
++def idle(root,stage,alive,timeout=35):
++    end=time.monotonic()+timeout
++    while not all((root/f'group-{stage}-{r}.idle').exists() for r in range(8)):
++        alive()
++        if time.monotonic()>=end:raise TimeoutError(('DP group did not drain',stage))
++        time.sleep(.025)
++
++def submit_base(pool,plan,call,drain):
++    # Keep 18 outstanding per rank; replenish from the same rank on completion.
++    from concurrent.futures import wait,FIRST_COMPLETED
++    import collections
++    rows=[collections.deque(q for q in plan if q[1]=='base' and q[0]==r) for r in range(8)]
++    if not all(len(q)>=18 for q in rows):raise ValueError('Insufficient arrivals')
++    pending={}
++    def put(r):
++        if rows[r]:pending[pool.submit(call,rows[r].popleft())]=r
++    for _ in range(18):
++        for r in range(8):put(r)
++    while pending:
++        drain()
++        done,_=wait(pending,timeout=.25,return_when=FIRST_COMPLETED)
++        for x in done:
++            r=pending.pop(x)
++            x.result()
++            put(r)
+diff --git a/prefix_guard.py b/prefix_guard.py
+new file mode 100644
+--- /dev/null
++++ b/prefix_guard.py
+@@ -0,0 +1,217 @@
++"""Local N-1 handoff for GraphLocal. This is never a network receipt."""
++from dataclasses import dataclass
++from hashlib import sha256
++from types import SimpleNamespace
++from local_ready import layout
++
++def sampling(r):
++    p=r.sampling_params
++    return p.seed,p.temperature,p.top_p,p.max_tokens,p.ignore_eos
++
++def owner(r,n,p):
++    sig=layout(r.req_id,n,r.block_ids,p)
++    if sig is None:
++        raise RuntimeError("Unverifiable local N-1 owner")
++    return sig
++
++def bits(t):
++    import torch
++    return t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
++
++def tail_digest(src,n):
++    # Hash only live native window/ring bytes and the last live KV/index rows.
++    # The native descriptor owns the page IDs and physical shapes.
++    d=sha256()
++    for (family,layer),(tensor,pages) in sorted(src.items()):
++        if family=="draft":continue
++        if family in ("state_cache_pool","window"):
++            d.update(str((family,layer)).encode())
++            d.update(bits(live_rows(family,tensor,pages,n)))
++            continue
++        else:
++            rows=tensor.shape[1]
++            if rows not in (64,128):raise RuntimeError("Bad native history geometry")
++            end=n*rows//128
++            if not end:continue
++            page,offset=divmod(end-1,rows)
++        if not 0<pages[page]<len(tensor):raise RuntimeError("Unowned source page")
++        d.update(str((family,layer)).encode())
++        d.update(bits(tensor[pages[page],offset]))
++    return d.hexdigest()
++
++def live_rows(family,tensor,pages,n):
++    import torch
++    width=tensor.shape[1]
++    window=family=="window"
++    if (window and width!=128) or (not window and width not in (16,32)):
++        raise RuntimeError("Bad native ring geometry")
++    pos=max(0,n-(128 if window else 8))
++    pieces=[]
++    while pos<n:
++        page,off=divmod(pos,width)
++        physical=pages[page if window else 0]
++        if not 0<physical<len(tensor):raise RuntimeError("Unowned source page")
++        take=min(n-pos,width-off)
++        pieces.append(tensor[physical,off:off+take])
++        pos+=take
++    return torch.cat(pieces,dim=0).cpu().contiguous()
++
++def imported(state,r,src):
++    # Reconstruct the active destination independently of the copy's slice
++    # calculation. Ignore padding in the native source. Check destination zeros.
++    import torch
++    from wzc_online.transfer_four import pack_window,_window_layers,_source_view
++    n,s=r.computed,r.slot
++    windows=_window_layers(state.values,state.plan,len(state.layers))
++    ring_ids=[l.layer_id for l in state.layers if l.mode=="c2a_full"]
++    for i in range(len(state.layers)):
++        live=live_rows("window",*src["window",i],n)
++        packed=pack_window(live.view(torch.uint8).reshape(-1,544))
++        expected=torch.zeros(384,528,dtype=torch.uint8)
++        expected[torch.arange(n-len(live),n)%384]=packed
++        actual=windows[i][s*3:s*3+3].cpu().contiguous().view(torch.uint8).reshape(384,528)
++        if not torch.equal(expected,actual):
++            raise RuntimeError("Window import mismatch at layer "+str(i))
++    for j,layer in enumerate(ring_ids):
++        live=live_rows("state_cache_pool",*src["state_cache_pool",layer],n)
++        expected=torch.zeros(8,1024,dtype=torch.float32)
++        expected[torch.arange(n-len(live),n)%8]=live.view(-1,1024)
++        dest=_source_view(state.values["state_cache_pool"],state.plan.source_shapes("state_cache_pool"),j)
++        if bits(expected)!=bits(dest[s]):
++            raise RuntimeError("C2A ring import mismatch at layer "+str(layer))
++
++def after_upload(worker,rows,audit):
++    from wzc_online.kv import producers
++    state=worker.online.request
++    for req in rows:
++        if req.bound or not req.computed:continue
++        receipt=worker._handoff.pending.pop(req.rid)
++        src=producers(worker,req)
++        if (receipt.n!=req.computed or receipt.params[:3]!=(req.seed,req.temperature,req.top_p)
++                or receipt.source!=tail_digest(src,req.computed)):
++            raise RuntimeError("Source or parameters changed during import")
++        imported(state,req,src)
++        audit('d16_import',key=sha256(req.rid.encode()).hexdigest()[:20],
++              rank=state.rank,slot=req.slot,generation=req.generation,source=receipt.source)
++
++def digest(worker,r,packet,n):
++    from wzc_online.kv import producers
++    req=SimpleNamespace(prompt=r.prompt_token_ids,blocks=r.block_ids,private=packet)
++    return tail_digest(producers(worker,req),n)
++
++@dataclass(frozen=True)
++class Stamp:
++    n:int
++    allocation:tuple
++    prompt:tuple
++    params:tuple
++    source:str
++
++class Handoff:
++    def __init__(self):
++        self.pending={}
++        self.ends={}
++        self.holds={}
++    def remove(self,finished):
++        for k in finished:
++            self.pending.pop(k,None)
++            self.ends.pop(k,None)
++            self.holds.pop(k,None)
++    def produced(self,r,w,packet,source):
++        k=r.req_id
++        pos=r.num_computed_tokens
++        end=pos+w
++        n=len(r.prompt_token_ids)-1
++        if not 0<=pos<end<=n or k in self.holds or k in self.pending:
++            raise RuntimeError("Unexpected local prefix extent")
++        previous=self.ends.get(k)
++        params=sampling(r)
++        if previous is not None and previous!=(pos,params):
++            raise RuntimeError("Gap, duplicate or changed sampling during local prefix")
++        self.ends[k]=(end,params)
++        if end==n:
++            self.holds[k]=Stamp(n,owner(r,n,packet),tuple(r.prompt_token_ids),params,source())
++    def consume(self,r,packet,source):
++        k=r.req_id
++        stamp=self.holds.get(k)
++        n=len(r.prompt_token_ids)-1
++        if n==0 and not r.num_computed_tokens and stamp is None:
++            return None
++        if (stamp is None or stamp.n!=n or r.num_computed_tokens!=n
++                or stamp.params!=sampling(r) or stamp.prompt!=tuple(r.prompt_token_ids)
++                or stamp.allocation!=owner(r,n,packet) or packet.get('confirmed_length')!=n
++                or stamp.source!=source()):
++            raise RuntimeError("Local N-1 changed before first decode")
++        self.remove([k])
++        return stamp
++
++def capture(worker,local):
++    for k,w in local.num_scheduled_tokens.items():
++        r=worker._split.waiting[k]
++        packet=local.private_circle_metadata[k]
++        worker._handoff.produced(r,w,packet,lambda:digest(worker,r,packet,len(r.prompt_token_ids)-1))
++
++def validate(worker,batch,audit):
++    for r in batch.scheduled_new_reqs:
++        k=r.req_id
++        packet=batch.private_circle_metadata[k]
++        stamp=worker._handoff.consume(r,packet,lambda:digest(worker,r,packet,len(r.prompt_token_ids)-1))
++        if stamp:
++            worker._handoff.pending[k]=stamp
++            audit('d16_n1',key=sha256(k.encode()).hexdigest()[:20],rank=worker.online.rank,
++                  length=stamp.n,seed=stamp.params[0],tail=stamp.source)
++
++def check_new(state,rows):
++    import torch
++    from decode_metadata import (STATE_VALID, STATE_GENERATION, STATE_ANCHOR, STATE_COMMITTED,
++        STATE_DRAFT_COUNT, STATE_LIMIT, STATE_DRAFT_WRITE_START)
++    for r in rows:
++        if r.bound:continue
++        v=state.values
++        s=r.slot
++        meta=v['state_meta'][s].cpu()
++        tokens=v['state_tokens'][s].cpu()
++        want={STATE_VALID:1,STATE_GENERATION:r.generation,STATE_ANCHOR:r.computed,
++              STATE_COMMITTED:r.computed,STATE_DRAFT_COUNT:-1,STATE_LIMIT:state.context,
++              STATE_DRAFT_WRITE_START:r.computed}
++        if (len(r.prompt)!=r.computed+1 or any(int(meta[i])!=x for i,x in want.items())
++                or int(tokens[0])!=int(r.prompt[-1]) or torch.count_nonzero(tokens[1:]).item()
++                or not torch.equal(meta,state.resources.state['state_meta'][state.rank,s])):
++            raise RuntimeError("Incorrect first anchor or draft initialization")
++
++
++def observe(remaining,worker,last,n,audit):
++    """Only actual emitted decisions. The first step has no proposal row."""
++    online=worker.online
++    v=online.request.values
++    for i,s,temperature,seed in online._first_rows:
++        remaining[last[i][0]]=0
++    for key in list(remaining):
++        if key not in {k for k,_ in last}:remaining.pop(key)
++    if not remaining:return
++    counts=v['accepted_counts'][:n].cpu().tolist()
++    for i,(key,params) in enumerate(last):
++        if key not in remaining:continue
++        rid,s,g=key
++        offset=remaining[key]
++        used=int(counts[i])
++        if not 1<=used<=6 or (not offset and used!=1):
++            raise RuntimeError('Incorrect K5 initial width')
++        upto=min(5-offset,used)
++        draft=None
++        if offset:
++            span=slice((s+1)*5,(s+2)*5)
++            draft=sha256(b''.join(bits(v[name][span]) for name in
++                 ('mtp_token_ids_pool','mtp_logprobs_index_pool','mtp_logprobs_pool'))).hexdigest()
++        ids=v['accepted_ids'][i,:upto].cpu()
++        meta=v['state_meta'][s].cpu()
++        if not offset and any(int(t.item())!=int(ids[0]) for t in (v['state_tokens'][s,0],
++                v['last_sampled'][i],v['anchor_ids'][i],v['target_sampled_ids'][6*i,0])):
++            raise RuntimeError('Initial token not committed to its physical slot')
++        audit('d16_start',key=sha256(rid.encode()).hexdigest()[:20],rank=online.request.rank,
++              row=i,slot=s,generation=g,wave=worker._wave_id,index=offset,live=n,accepted=used,
++              seed=params[2] if params else None,anchor=int(meta[2]),draft=draft,
++              decisions=sha256(bits(ids)).hexdigest(),
++              logits=[sha256(bits(x)).hexdigest() for x in v['sample_logits_buf'][6*i:6*i+upto].cpu()])
++        if offset+used>=5:del remaining[key]
++        else:remaining[key]+=used
+diff --git a/prepare.py b/prepare.py
+new file mode 100644
+--- /dev/null
++++ b/prepare.py
+@@ -0,0 +1,52 @@
++from pathlib import Path as P
++import os,json,hashlib,shutil
++D=P(os.environ['D'])
++B=P(os.environ['B'])
++from d16_drain import prepare
++prepare(D/'combo_core/vllm')
++L=D/'run027q/decode'
++s=(L/'decode.sh').read_text()
++s=s[:s.index('if [[ "$ENABLE_MOONCAKE"')]+'export PYTHONHASHSEED=0 ACL_OP_INIT_MODE=2\n'+s[s.index('source ../../runtime_native.sh'):]
++s=s.replace('../../runtime_native.sh','"$D/runtime_native.sh"').replace('../../guard_native.py','"$D/guard_native.py"')
++s=s.replace('ARGS+=(--worker-cls wzc_online.worker.OnlineWorker)','''export PYTHONPATH="$job/overlay:$job:$PYTHONPATH"
++if [[ "$SOLO_CASE" == C || "$SOLO_CASE" == K ]];then worker=GraphLocal;else worker=NativeLocal;fi
++ARGS+=(--worker-cls "worker_local.$worker" --skip-mm-profiling)''')
++s=s.replace('ARGS+=(--worker-cls "worker_local.$worker" --skip-mm-profiling)', '''python -B -c 'import os,importlib.util as iu;from pathlib import Path;import json
++d=Path(os.environ["D"]).resolve()
++for name in ("pypto","simpler","wzc_online","dspark_kernel","decode_fwd_dspark","pypto_serving"):
++ p=Path(iu.find_spec(name).origin).resolve()
++ assert p.is_relative_to(Path(os.environ["job"]) if name=="wzc_online" else d),p
++ print("SOLO_MODULE",name,p)
++print("SOLO_FLAGS",os.environ["DSPARK_V41_SHA256"],os.environ["PD_REUSE_PACKED"],os.environ["DSPARK_V41_MODE"])'
++ARGS+=(--worker-cls "worker_local.$worker" --skip-mm-profiling)''')
++s=s.replace('wzc_online.prefix_scheduler.PrefixScheduler','sched_local.LocalScheduler').replace('--max-num-batched-tokens "$d_tokens"','--max-num-batched-tokens 2048')
++s=s.replace('  --kv-transfer-config "$KV_TRANSFER_CONFIG" \\\n','')
++s=s[:s.index('  --profiler-config')]+'  "$'+'{ARGS[@]}"\n'
++assert 'kv-transfer-config' not in s and 'LocalScheduler' in s and 'GraphLocal' in s and '--max-num-batched-tokens 2048' in s
++assert s.count('vllm serve /path/to/model')==1
++s=s.replace('vllm serve /path/to/model','python -B "$job/d16_cli.py" serve "$MODEL_PATH"')
++assert '--max-num-seqs "$d_slots"' in s and '--gpu-memory-utilization 0.93' in s
++s=s.replace('d_tokens=$(( d_required > 50 ? d_required : 50 ))','d_tokens=2048')
++assert 'd_tokens=2048' in s and 'd_rows=$((6 * d_slots))' in s and 'num_speculative_tokens":5' in s
++P('decode.sh').write_text(s)
++from mix_policy import add_interval as configure
++configure(P('decode.sh'))
++s=(L/'launch_online_dp.py').read_text().replace('"../../adapt027/diagnostics/window.sh"',repr(str(D/'adapt027/diagnostics/window.sh')))
++assert '../../' not in s
++P('launch_online_dp.py').write_text(s)
++src=P("inputs.json")
++data=json.loads(src.read_bytes())
++assert len(data)==208
++data=data[:208]
++print('INPUT',hashlib.sha256(src.read_bytes()).hexdigest())
++plan=[]
++for kind,rows in [('warm',data[:8]),('prime',data[8:48]),('base',data)]:
++    for j,x in enumerate(rows):
++        ids=x['ids'] if kind=='base' else x['ids'][-768:]
++        limit=x['limit'] if kind=='base' else 32
++        rank=j%8;i=j//8
++        q=dict(model='deepseek-v41',prompt=ids,max_tokens=limit,temperature=1.0,top_p=1.,ignore_eos=False,stream=True,stream_options={'include_usage':True},seed=7100+len(plan),return_token_ids=True)
++        plan.append((rank,kind,i,len(ids),limit))
++        P(f'{kind}-{rank}-{i}.req').write_text(json.dumps(q,separators=(',',':')))
++P('plan.json').write_text(json.dumps(plan))
++print('PLAN',len(plan))
+diff --git a/sched_local.py b/sched_local.py
+new file mode 100644
+--- /dev/null
++++ b/sched_local.py
+@@ -0,0 +1,142 @@
++"""Standalone diagnostic. No transfer metadata, no fabricated token, no draft override."""
++import os, json, time, ast, hashlib, textwrap
++from pathlib import Path
++import vllm.v1.core.sched.scheduler as core
++from vllm.v1.core.sched.async_scheduler import AsyncScheduler
++from vllm.v1.core.sched.scheduler import Scheduler
++from boundary import cap
++mode=os.environ['SOLO_CASE']
++assert mode in ('A','B','C','K')
++def build():
++    # Freeze the deployed source. Only cap local chunk spans before allocation.
++    raw=Path(core.__file__).read_bytes()
++    if hashlib.sha256(raw).hexdigest()!='7fe370fa7b95c6dc2650b511b446b6253c592301bddcbb32c9b3433aa08ebcbd':
++        raise RuntimeError("Unexpected vLLM scheduler source")
++    [cls]=[c for c in ast.parse(raw).body if isinstance(c,ast.ClassDef) and c.name=='Scheduler']
++    [f]=[c for c in cls.body if isinstance(c,ast.FunctionDef) and c.name=='schedule']
++    src=textwrap.dedent(''.join(raw.decode().splitlines(True)[f.lineno-1:f.end_lineno]))
++    key='num_new_tokens = min(num_new_tokens, token_budget)'
++    assert src.count(key)==2 and 'super(' not in src and not f.decorator_list
++    p,q,r=src.split(key)
++    src=p+'num_new_tokens = cap(num_new_tokens, token_budget, request.num_prompt_tokens, request.num_computed_tokens)'+q+'num_new_tokens = cap(num_new_tokens, token_budget, request.num_prompt_tokens, num_computed_tokens, getattr(request, "private_circle_original_hit_length", 0))'+r
++    from mix_policy import align_start
++    # The global DP clock supplied by EngineCore is the only alignment input.
++    # Backlog in the vanilla capacity heuristic can disable every opportunity.
++    # For this isolated GraphLocal experiment, preserve all in-flight chunks.
++    hook='    scheduled_new_reqs: list[Request] = []'
++    anchor='    # First, schedule the RUNNING requests.'
++    assert src.count(hook)==src.count(anchor)==1
++    src=src.replace(anchor, """    if self.scheduler_config.prefill_schedule_interval > 1 and standalone:
++        defer_prefills = align_start(self, throttle_prefills)
++""" + anchor)
++    ns={**vars(core),'cap':cap,'align_start':align_start,
++        'standalone':mode=='C' and os.environ.get("MIX_MODE")=="joint"}
++    exec(compile(src,'<local-preparation-schedule>','exec'),ns)
++    return ns['schedule']
++class LocalScheduler(AsyncScheduler):
++    _local=build()
++    def __init__(self,*args,**kw):
++        super().__init__(*args,**kw)
++        assert self.vllm_config.kv_transfer_config is None
++        assert self.num_spec_tokens==5 and self.scheduler_config.max_num_seqs==16
++        if self.scheduler_config.prefill_schedule_interval>1:
++            assert mode=="C" and os.environ["MIX_MODE"]=="joint"
++            assert self.parallel_config.data_parallel_size==8 and self.policy.name=="FCFS"
++            assert self.scheduler_config.prefill_schedule_interval in (2,4,6,8)
++        # No generated or final local token is ever published to the shared pool.
++        owner=self.kv_cache_manager.coordinator
++        native_cache=owner.cache_blocks
++        def cache_blocks(request,num_computed_tokens):
++            return native_cache(request,min(num_computed_tokens,max(0,request.num_prompt_tokens-1)))
++        owner.cache_blocks=cache_blocks
++        from wzc_online.packed_prefix import PageVersions
++        self._versions=PageVersions()
++        self._hit={}
++        from ordered_input import install
++        install(self,self.parallel_config.data_parallel_rank)
++        from types import SimpleNamespace
++        from wzc_online.decode_budget import install as install_budget
++        install_budget(self, SimpleNamespace(event=lambda kind,req,**kw:print(kind,req.request_id,kw,flush=True)))
++        if self._ax_pool is None:raise RuntimeError("D16 pool is mandatory")
++        self._journal={}
++        self._paused=set()
++        self._file=open(os.path.join(os.environ['job'],'steps-%d.jsonl'%self.parallel_config.data_parallel_rank),'x',buffering=1)
++    def schedule(self,*args,**kw):
++        before=time.monotonic_ns()
++        if mode=='B':
++            # A native row absent in the previous batch has no prev_position
++            # in the GPU sampler. Restart it from its accepted history. No -1
++            # draft placeholders may be used as token IDs on re-entry.
++            for x in self.running:
++                if x.request_id in self._paused:
++                    if x.num_output_placeholders:
++                        raise RuntimeError('previous output was not retired before native resume')
++                    if any(t!=-1 for t in x.spec_token_ids):
++                        raise RuntimeError('unexpected materialized draft')
++                    x.spec_token_ids=[]
++            self._paused.clear()
++        tail=[x for x in self.running if x.num_computed_tokens==x.num_prompt_tokens-1]
++        old=[x for x in self.running if x.num_computed_tokens>=x.num_prompt_tokens]
++        pad=[]
++        if mode=='K' and old and tail:
++            # Reproduce pad_spec_decode on a locally prepared row. Supply only
++            # invalid draft sentinels, as on V1's WAITING -> RUNNING path.
++            for x in tail:
++                if x.num_computed_tokens<=0 or x.num_tokens!=x.num_prompt_tokens: continue
++                if x.num_output_placeholders or x.spec_token_ids:
++                    raise RuntimeError('tail has draft state')
++                if x.num_computed_tokens+1+self.num_spec_tokens>self.max_model_len:continue
++                x.spec_token_ids=[-1]*self.num_spec_tokens
++                pad.append(x)
++        held=[]
++        if mode=='B' and tail and old:
++            for x in old:
++                held.append((x,x.next_decode_eligible_step))
++                x.next_decode_eligible_step=max(x.next_decode_eligible_step,self.current_step+2)
++        try:
++            o=self._local(*args,**kw)
++        finally:
++            for x,v in held:x.next_decode_eligible_step=v
++        for x in pad:
++            if x.request_id not in o.num_scheduled_tokens:
++                x.spec_token_ids=[]
++            elif (o.num_scheduled_tokens[x.request_id]!=1+self.num_spec_tokens or
++                  o.scheduled_spec_decode_tokens.get(x.request_id)!=[-1]*self.num_spec_tokens):
++                raise RuntimeError('incomplete tail reservation')
++        if held:
++            self._paused.update(x.request_id for x,v in held)
++            assert self._paused.isdisjoint(o.num_scheduled_tokens)
++            assert all(x.request_id in o.num_scheduled_tokens for x in tail)
++        if o.total_num_scheduled_tokens:
++            c=o.scheduled_cached_reqs
++            pos=dict(zip(c.req_ids,c.num_computed_tokens))
++            pos.update({x.req_id:x.num_computed_tokens for x in o.scheduled_new_reqs})
++            rows=[(rid,pos[rid],w,self.requests[rid].num_prompt_tokens) for rid,w in o.num_scheduled_tokens.items()]
++            if hasattr(self, "_versions"):
++                from wzc_online.packed_prefix import describe,FIELD
++                packets=getattr(o,"private_circle_metadata",{}) or {}
++                for rid,n,width,length in rows:
++                    request=self.requests[rid]
++                    packet=packets.get(rid)
++                    if not packet:continue
++                    from wzc_online.page_lease import FIELD as EXTENT
++                    packet[EXTENT]=self._ax_pool.held[rid]
++                    hit=packet.get("original_prefix_hit_length")
++                    if hit is not None:
++                        real=min(hit,n,length-1)//128
++                        pages=self.kv_cache_manager.get_blocks(rid).blocks[0]
++                        self._hit[rid]=tuple(x.block_id for x in pages[:max(real,0)])
++                    if n==length-1:
++                        hint=describe(self.kv_cache_manager,request,self._hit.pop(rid,()),n,self._versions)
++                        if hint is not None:packet[FIELD]=hint
++                for rid in o.finished_req_ids:self._hit.pop(rid,None)
++            self._journal[id(o)]=[self.current_step,before,time.monotonic_ns(),rows,len(held)]
++        return o
++    def update_from_output(self,scheduler_output,model_runner_output):
++        tick=time.monotonic_ns()
++        item=self._journal.pop(id(scheduler_output),None)
++        result=super().update_from_output(scheduler_output,model_runner_output)
++        if item:
++            count=[len(x) for x in model_runner_output.sampled_token_ids]
++            self._file.write(json.dumps(item+[tick,time.monotonic_ns(),count],separators=(',',':'))+'\n')
++        return result
+diff --git a/smoke.py b/smoke.py
+new file mode 100644
+--- /dev/null
++++ b/smoke.py
+@@ -0,0 +1,73 @@
++from cases import *
++from cpu_fixture import Native,Output
++from unittest.mock import patch
++sys.modules['wzc_online.worker']=worker
++import worker_local as wl
++
++def prefix(req,end):
++    b=schedule([req])
++    req.num_computed_tokens=0
++    b.num_scheduled_tokens[req.req_id]=b.total_num_scheduled_tokens=end
++    return b
++def mix(ids,positions,new=(),last=(),finished=()):
++    b=schedule(new,ids,finished=finished)
++    b.scheduled_cached_reqs.num_computed_tokens=positions
++    for rid in last:
++        b.num_scheduled_tokens[rid]=1
++        b.total_num_scheduled_tokens-=5
++        b.scheduled_spec_decode_tokens.pop(rid)
++    for r in new:
++        r.num_computed_tokens=0
++        n=len(r.prompt_token_ids)-1
++        b.total_num_scheduled_tokens+=n-b.num_scheduled_tokens[r.req_id]
++        b.num_scheduled_tokens[r.req_id]=n
++    return b
++def host():
++    Routing.setUpClass()
++    with session(8) as q:
++        setup(q)
++        w=q.w
++        w.online.sample=None
++        for ticket in w.online.slots:ticket.timeline=None
++        w.__class__=wl.GraphLocal
++        w._local_vote=NS(set_phases=lambda p,d,s:setattr(w._local_vote,'prefill',p))
++        w._split=wl.Split()
++        w._local_ready={}
++        w._local_out=None
++        native=Native.execute_model
++        def run(obj,b):
++            if not b.num_scheduled_tokens:return native(obj,b)
++            names=list(b.num_scheduled_tokens)
++            return Output(names,{k:i for i,k in enumerate(names)},[[] for r in names])
++        with patch.object(Native,'execute_model',run),patch.object(wl,'rank_local_stage',q.f.stage):
++            def fire(b):
++                c=b.scheduled_cached_reqs
++                positions=dict(zip(c.req_ids,c.num_computed_tokens))
++                b.private_circle_metadata={}
++                if 'r0' in positions:
++                    b.private_circle_metadata['r0']=dict(pool_type='private',layout_version=1,
++                        physical_block_size=128,window_size=128,allocation_handle=0,
++                        blocks_per_allocation=2,num_allocations=2,private_num_blocks=5,
++                        draft_write_start=0,confirmed_length=positions['r0'],bounded_replay_length=0)
++                    assert not hasattr(wl.replace(b),'private_circle_metadata')
++                x=q.take(q.fire(b))
++                if 'r0' in positions:
++                    assert b.private_circle_metadata['r0']['draft_write_start']==0
++                    assert w.ledger.live['r0'].private['confirmed_length']==positions['r0']
++                    assert w.ledger.live['r0'].private['draft_write_start']==255
++                assert x.req_ids==list(b.num_scheduled_tokens)
++                return list(map(len,x.sampled_token_ids))
++            assert fire(prefix(q.new(0),255))==[0]
++            assert fire(mix(['r0'],[255],last=['r0']))==[1]
++            assert fire(mix(['r0'],[256]))==[3]
++            assert w._flight is not None
++            assert fire(mix(['r0'],[259],new=[q.new(1),q.new(2)]))==[0,0,3]
++            assert fire(mix(['r0','r1','r2'],[262,255,255],last=['r1','r2']))==[3,1,1]
++            assert fire(mix(['r0','r1','r2'],[265,256,256]))==[3,3,3]
++            assert w._flight is not None
++            assert fire(mix(['r1','r2'],[259,259],finished=['r0']))==[3,3]
++            w._drain()
++            validate(q)
++            assert not w._split.waiting
++    print('BRIDGE_OK')
++host()
+diff --git a/supervise.py b/supervise.py
+new file mode 100644
+--- /dev/null
++++ b/supervise.py
+@@ -0,0 +1,159 @@
++import sys,os,signal,socket,json,subprocess,time,http.client,threading,concurrent.futures as cf
++from pathlib import Path
++IP=os.environ["DECODE_HOST"]
++def say(*a):print(time.strftime("%F %T"),*a,flush=True)
++def check(port):
++    c=http.client.HTTPConnection(IP,port,timeout=0.8)
++    try:
++        c.request('GET','/health')
++        return c.getresponse().status==200
++    except (OSError,http.client.HTTPException):return False
++    finally:c.close()
++def child():
++    for p in list(range(27200,27208))+[22322]:
++        with socket.socket() as s:s.bind(('',p))
++    args=[sys.executable,'-u','-B','launch_online_dp.py','--dp-size','8','--tp-size','1','--dp-size-local','8','--dp-rank-start','0','--dp-address',IP,'--dp-rpc-port','22322','--vllm-start-port','27200','--role','decode']
++    with open('engine.log','xb') as f:
++        return subprocess.Popen(args,start_new_session=True,stdout=f,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL)
++def finish(p):
++    for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,signal.SIG_IGN)
++    for sig,t in ((signal.SIGTERM,15),(signal.SIGKILL,4)):
++        try:os.killpg(p.pid,sig)
++        except ProcessLookupError:break
++        until=time.monotonic()+t
++        while time.monotonic()<until:
++            p.poll()
++            try:os.killpg(p.pid,0)
++            except ProcessLookupError:return
++            time.sleep(.25)
++    p.poll()
++def terminate(*a):raise SystemExit(143)
++def call(item):
++    rank,kind,i,n,limit=item
++    key=f'{kind}-{rank}-{i}'
++    from mix_policy import payload
++    q=payload(item)
++    c=http.client.HTTPConnection(IP,27200+rank,timeout=600)
++    ts=time.monotonic_ns()
++    pieces=[]; events=[]; usage=None; reason=None;done=False
++    try:
++        c.request('POST','/v1/completions',q,{'Content-Type':'application/json','X-Request-Id':key})
++        resp=c.getresponse()
++        if resp.status!=200:raise RuntimeError((key,resp.status,resp.read(900)))
++        for line in resp:
++            if not line.startswith(b'data:'):continue
++            b=line[5:].strip()
++            if b==b'[DONE]':done=True;break
++            now=time.monotonic_ns()
++            ev=json.loads(b)
++            if ev.get('error'):raise RuntimeError(str(ev['error'])[:400])
++            if ev.get('usage'):usage=ev['usage']
++            for out in ev['choices']:
++                pieces.append(out.get('text') or '')
++                ids=out.get('token_ids')
++                if ids:events.append([now,ids])
++                if out.get('finish_reason'):reason=out['finish_reason']
++    finally:c.close()
++    Path(key+'.json').write_text(json.dumps(dict(text="".join(pieces),item=item,sent=ts,usage=usage,reason=reason,events=events,done=done)))
++    assert done and usage and usage['prompt_tokens']==n and 0<usage['completion_tokens']<=limit and reason in ('length','stop'),(key,usage,reason)
++    say(key,usage['completion_tokens'],reason,len(events))
++def stop_idle_api(p):
++    # Only after every natural client has finished and all DP ranks are idle.
++    import re
++    raw=Path('engine.log').read_bytes()
++    ids={int(v) for v in re.findall(rb'Started server process \[(\d+)\]',raw)}
++    if len(ids)!=8 or p.poll() is not None:
++        raise RuntimeError('Unverified API process group')
++    for pid in ids:
++        if os.getpgid(pid)!=p.pid or os.getsid(pid)!=p.pid:
++            raise RuntimeError('Unexpected service group')
++    from d16_drain import authorize, check_closed
++    authorize(Path.cwd(), p.pid, ids)
++    say('API_DRAIN',len(ids))
++    for pid in sorted(ids):
++        try:
++            if os.getpgid(pid)==p.pid and os.getsid(pid)==p.pid:os.kill(pid,signal.SIGTERM)
++        except ProcessLookupError:pass
++    if p.wait(timeout=12)!=0:raise RuntimeError('API group exited abnormally')
++    check_closed(Path.cwd(), ids)
++
++def main():
++    signal.signal(signal.SIGTERM,terminate)
++    signal.signal(signal.SIGHUP,terminate)
++    p=child();start=time.monotonic()
++    Path("engine.pid").write_text(str(p.pid))
++    pool=cf.ThreadPoolExecutor(max_workers=144)
++    def alive():
++        if time.monotonic()-start>2600 or (not Path("ready").exists() and time.monotonic()-start>1200) or p.poll()!=None or Path('stop').exists():raise RuntimeError(('aborted',p.poll()))
++    try:
++        ok=set();last=0;move=start
++        while len(ok)<8:
++            alive()
++            with open('engine.log','rb') as f:
++                f.seek(last)
++                b=f.read()
++                if b:
++                    last=f.tell();move=time.monotonic()
++                    if any(w in b for w in (b'Engine core initialization failed',b'EngineCore failed to start',b'Worker failed to start',b'D_RANK_FAILED',b'error: unrecognized arguments',b'Failed to initialize model',b'worker process died',b'EngineCore encountered a fatal error',b'Failed to start worker',b'Child process failed')):
++                        raise RuntimeError('startup failure')
++            if time.monotonic()-move>300:raise TimeoutError('no startup progress')
++            for i in range(8):
++                if i not in ok and check(27200+i):
++                    ok.add(i);say('ready',i)
++            if len(ok)<8:time.sleep(2)
++        assert all(check(27200+i) for i in range(8))
++        Path('ready').touch()
++        plan=json.loads(Path('plan.json').read_text())
++        from ordered_input import idle,submit_base
++        stage=0
++        def drain(fs):
++            nonlocal stage
++            while fs:
++                alive()
++                completed,fs=cf.wait(fs,timeout=.5,return_when=cf.FIRST_COMPLETED)
++                for x in completed:x.result()
++            stage+=1
++            idle(Path.cwd(),stage,alive)
++        def send(group):
++            return [pool.submit(call,item) for item in group]
++        drain(send([x for x in plan if x[1]=='warm']))
++        drain(send([x for x in plan if x[1]=='prime']))
++        from mix_policy import preheat
++        preheat(drain,send,say)
++        time.sleep(.3)
++        log=Path('engine.log').read_bytes()
++        if b'"reason":"private_missing"' in log or b'"overlap":true' not in log:
++            raise RuntimeError("Missing pipeline activity or private ring metadata during warmup")
++        say('warm done')
++        Path('measuring').touch()
++        progress=[time.monotonic(),None]
++        def progress_guard():
++            alive()
++            now=time.monotonic()
++            if now-progress[0] < 45:return
++            sizes=tuple((t.stat().st_size,t.stat().st_mtime_ns) for t in sorted(Path.cwd().glob('steps-*.jsonl')))
++            snapshot=(sizes,len(list(Path.cwd().glob('base-*.json'))))
++            if snapshot!=progress[1]:
++                progress[:]=[now,snapshot]
++                say("D16_MEASURING_PROGRESS",int(now-start),snapshot[1],sum(z[0] for z in sizes))
++            elif now-progress[0]>420:
++                raise TimeoutError("D16 no step or completion progress for 420s")
++            else:
++                # Poll at most once per 10s even during a long new-shape compile.
++                progress_guard.next_check=now+10
++        def check_progress():
++            if time.monotonic()<getattr(progress_guard,'next_check',0):return alive()
++            progress_guard()
++        submit_base(pool,plan,call,check_progress)
++        idle(Path.cwd(),5,alive,timeout=20)
++        stop_idle_api(p)
++        say('complete')
++    finally:
++        finish(p)
++        pool.shutdown(wait=False,cancel_futures=True)
++        try:os.killpg(p.pid,0)
++        except ProcessLookupError:Path("reaped").write_text(str(p.pid))
++        else:raise RuntimeError("engine group still present")
++        say('drained')
++    Path('success').touch(exist_ok=False)
++if __name__=='__main__':main()
+diff --git a/test_state.py b/test_state.py
+new file mode 100644
+--- /dev/null
++++ b/test_state.py
+@@ -0,0 +1,61 @@
++from types import SimpleNamespace as NS
++from threading import Lock
++from pathlib import Path
++import os, torch, ast
++from d16_state import *
++assert os.environ["ASCEND_RT_VISIBLE_DEVICES"]=="-1"
++torch.set_num_threads(1)
++state=NS(rank=0,routes=NS(lock=Lock(),reads=set()),owners=[None]*16,values={})
++templates={}
++for i,name in enumerate(POOLS):
++    shape=(325,1024) if i>=2 else (325,)
++    templates[name]=torch.full((1,*shape),-1.,dtype=(torch.int32 if i%2==0 else torch.float32))
++    state.values[name]=torch.full(shape,33.,dtype=templates[name].dtype)
++state.resources=NS(state=templates)
++def make(r):
++    key=('cmpl-'+str(r),r,3)
++    return NS(slot=r,bound=True,generation=3,key=key,replay_key=(key,(1.,1.,7148+r)))
++rows=[make(i) for i in range(16)]
++for r in rows:
++    r.bound=False
++    refresh(state,rows)
++    for name,val in state.values.items():
++        assert (val[:5]==33).all() and (val[5:(r.slot+2)*5]==-1).all() and (val[(r.slot+2)*5:]==33).all()
++    r.bound=True
++rows[0].bound=False
++for kind in ('reads','owner','duplicate'):
++    if kind=='reads':state.routes.reads.add(1)
++    if kind=='owner':state.owners[0]=rows[0].key
++    try:refresh(state,rows+[rows[0]] if kind=='duplicate' else rows)
++    except RuntimeError:pass
++    else:raise AssertionError(kind)
++    state.routes.reads.clear();state.owners[0]=None
++rows[0].bound=True
++def original(rows,wait=True):
++    state._binding=tuple(r.replay_key for r in rows)
++    state.routes.active=tuple(r.key for r in rows)
++    state._tables=dict(slot_ids=torch.tensor([r.slot for r in rows]),generations=torch.tensor([3]*len(rows)),sampling_seeds=torch.tensor([7148+r.slot for r in rows]),sampling_top_ps=torch.ones(len(rows)),sampling_temperatures=torch.ones(len(rows)))
++    state.values.update({k:v.clone() for k,v in state._tables.items()})
++    return len(rows)
++state.values["sample_logits_buf"]=torch.arange(96*256,dtype=torch.float32).reshape(96,256)
++worker=NS(online=NS(request=state,bind=original,_launch=lambda n,s,g:n),_wave_id=1)
++audits=[]
++install(worker,lambda name,**kw:audits.append(kw))
++for batch in [rows,rows[1:15],rows[2:15],rows[2:15],rows[2:15],rows[3:]+[rows[0]],[]]:
++    n=worker.online.bind(batch)
++    assert worker.online._launch(n,0,0)==n
++assert len(audits)==16+14+13*2+14
++original(rows)
++for k in list(state._tables):
++    state.values[k][0]+=1
++    try:verify_bind(state,rows)
++    except RuntimeError:pass
++    else:raise AssertionError(k)
++    state.values[k][0]-=1
++print("D16_STATE_PASS 16 physical slots, 8 fault cases, 70 row traces")
++for name in ('d16_cli.py','d16_drain.py','d16_launcher.py','d16_state.py','worker_local.py','supervise.py'):
++    compile(Path(name).read_bytes(),name,'exec')
++for p in Path('.').glob('*.req'):
++    assert p.read_bytes()==(Path(os.environ['FROZEN_ORIG'])/p.name).read_bytes()
++assert len(list(Path('.').glob('*.req')))==256
++print('INPUTS_IDENTICAL 256')
+diff --git a/v1_fixture.py b/v1_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/v1_fixture.py
+@@ -0,0 +1,35 @@
++"""Use vLLM 0.27.1 dataclasses from the deployment source without device imports."""
++from dataclasses import dataclass, field
++from functools import cached_property
++from types import SimpleNamespace as NS
++from pathlib import Path
++import os, ast, hashlib
++source_root=Path(os.getenv("V1_CPU_ROOT", "../vllm/vllm"))
++files={'v1/core/sched/scheduler.py':'c67bda2886b52865ddafabaae7d797c359e930752f374421a33e537d94a5f45a',
++       'v1/core/sched/output.py':'51643386fab3a56b7747aa784ad657833966ebe823acee1f37222e33c1e5696a',
++       'v1/outputs.py':'9860c23e2afab49933735ea14073e4f81a1732e4f8256b197cee5b19020345ac'}
++for path,digest in files.items():
++    content=(source_root/path).read_bytes()
++    assert hashlib.sha256(content).hexdigest()==digest
++    for node in ast.parse(content).body:
++        if isinstance(node,ast.ClassDef) and node.name in ('NewRequestData','SchedulerOutput','CachedRequestData',
++            'ScheduledEncoderInputStats','ModelRunnerOutput','KVConnectorOutput'):
++            exec('from __future__ import annotations\n'+ast.unparse(node),globals())
++
++def request(rid,limit=32):
++    return NewRequestData(req_id=rid,prompt_token_ids=[9],mm_features=[],sampling_params=NS(temperature=0,max_tokens=limit),
++                          pooling_params=None,block_ids=(),num_computed_tokens=0,lora_request=None)
++
++def schedule(new=(),cached=(),finished=(),preempted=(),width=6):
++    batch=SchedulerOutput.make_empty()
++    batch.scheduled_new_reqs=list(new)
++    n=len(cached)
++    batch.scheduled_cached_reqs=CachedRequestData(list(cached),set(),[],{},[None]*n,[3]*n,[1]*n)
++    sizes={r.req_id:len(r.prompt_token_ids)-r.num_computed_tokens for r in new}|{rid:width for rid in cached}
++    batch.num_scheduled_tokens=sizes
++    batch.total_num_scheduled_tokens=sum(sizes.values())
++    batch.scheduled_spec_decode_tokens={rid:[-1]*(width-1) for rid in cached}
++    batch.finished_req_ids=set(finished)
++    batch.preempted_req_ids=set(preempted)
++    batch.kv_connector_metadata=object()
++    return batch
+diff --git a/worker_local.py b/worker_local.py
+new file mode 100644
+--- /dev/null
++++ b/worker_local.py
+@@ -0,0 +1,390 @@
++import os
++from wzc_online.worker import OnlineWorker, PrefillWorker, audit
++from local_ready import delivery
++_STAGE=os.environ.get("PD_PREFIX_STAGE")=="1"
++class LocalCheck:
++    # Neither local worker consumes external KV. Validate the standalone setup.
++    decode=False
++    def initialize_from_config(self,kv_cache_config):
++        value=super().initialize_from_config(kv_cache_config)
++        runner=self.model_runner
++        fn=runner._may_reorder_batch
++        if fn.__module__!='vllm.v1.worker.gpu_model_runner':
++            raise RuntimeError(('unverified reorder hook',fn.__module__))
++        width=1+self.vllm_config.speculative_config.num_speculative_tokens
++        audit('local_order',rank=self.vllm_config.parallel_config.data_parallel_rank,
++              previous=runner.reorder_batch_threshold,width=width,hook=fn.__module__)
++        runner.reorder_batch_threshold=width
++        if os.environ["SOLO_CASE"]=="K":
++            original=runner._determine_batch_execution_and_padding
++            def dispatch(*args,**kw):
++                res=original(*args,**kw)
++                if getattr(self,'_trace_pad',False):
++                    audit('pad_graph',rank=self.online.rank,wave=self._wave_id+1,
++                          mode=str(res[0]),n=kw.get('num_reqs'),size=kw.get('num_tokens'),
++                          forced=bool(kw.get('force_eager')),padded=int(res[1].num_tokens))
++                return res
++            runner._determine_batch_execution_and_padding=dispatch
++        return value
++    def init_device(self):
++        v=self.vllm_config
++        s=v.scheduler_config
++        assert v.kv_transfer_config is None and s.max_num_seqs==16 and s.async_scheduling
++        assert v.cache_config.enable_prefix_caching and s.max_num_batched_tokens==2048
++        assert s.get_scheduler_cls().__name__=='LocalScheduler'
++        import hashlib
++        from pathlib import Path
++        from wzc_online import transfer_four, four_inputs
++        validator = Path(four_inputs.__file__).resolve()
++        digest = hashlib.sha256(validator.read_bytes()).hexdigest()
++        model = v.model_config.model
++        if (transfer_four.sources_for_read is not four_inputs.sources_for_read
++                or validator != Path(os.environ["job"])/"overlay/wzc_online/four_inputs.py"
++                or digest != "50978763babd60218c8d2be7aff85ad9116aa7d2553a578e7b3054e7b0bdc693"
++                or model != os.environ["MODEL_PATH"]):
++            raise RuntimeError("incorrect validator or weights")
++        audit("validator_path", rank=v.parallel_config.data_parallel_rank, source=str(validator),
++              digest=digest, model=model, mode=os.environ["MIX_MODE"])
++        from wzc_online import buffers, rank as rank_module, protocol, worker_routes
++        for module in (buffers,rank_module,protocol,transfer_four,worker_routes):
++            if Path(module.__file__).resolve().parent != validator.parent:
++                raise RuntimeError(module.__file__)
++        if (buffers.transfer is not transfer_four.transfer or protocol._check_prompt is None
++            or os.environ["DSPARK_V41_SHA256"]!=os.environ["EXPECTED_GRAPH"]):
++            raise RuntimeError("D33 graph or active transfer mismatch")
++        draft=int(os.environ['PYPTO_V41_DRAFT_GUMBEL'])
++        assert draft in (0,1)
++        audit("draft_mode",mode=draft,rank=v.parallel_config.data_parallel_rank,graph=os.environ["DSPARK_V41_SHA256"])
++        audit("d33_image",rank=v.parallel_config.data_parallel_rank,graph=os.environ["DSPARK_V41_SHA256"],
++              transfer=hashlib.sha256(Path(transfer_four.__file__).read_bytes()).hexdigest(), flags={k:v for k,v in os.environ.items() if k.startswith('PD_') and v in ('0','1')})
++        audit("D_local",mode=os.environ["SOLO_CASE"],source=__file__,worker=type(self).__name__,rank=v.parallel_config.data_parallel_rank,local_budget=s.max_num_batched_tokens)
++        from wzc_online import worker
++        sha=lambda mod:hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
++        audit("standalone_pair",rank=v.parallel_config.data_parallel_rank,worker=sha(worker),protocol=sha(protocol),
++              arm=Path(os.environ['job'],'arm').read_text().strip(),source=worker.__file__)
++        arm=Path(os.environ["job"],"arm").read_text().strip()
++        assert arm in ("0","1") and not _STAGE
++        if arm=="1":
++            from wzc_online import early_issue,gap4
++            assert early_issue.ENABLED and early_issue.PREPARE and gap4.MIXED and gap4.WINDOW
++            assert gap4._gap4_guard is not None and protocol.GAPS and not gap4.TRACE
++        from simpler_setup.runtime_builder import RuntimeBuilder
++        binaries=RuntimeBuilder('a5').get_binaries('host_build_graph',build=False)
++        path=Path(binaries.host_path).resolve()
++        assert path.is_relative_to(Path(os.environ['D'])/'site')
++        assert sha(worker)==os.environ['EXPECTED_WORKER']
++        assert sha(buffers)==os.environ['EXPECTED_BUFFER']
++        audit("gap5_arm",rank=v.parallel_config.data_parallel_rank,arm=arm,graph=os.environ['EXPECTED_GRAPH'],
++              worker=sha(worker),buffers=sha(buffers),rt=str(path),runtime_pin=os.environ["EXPECTED_RT"],
++              capacity=s.max_num_seqs,local_only=True)
++        assert draft==0 and os.environ['PD_HOST_EMBED']=="1"
++        from host_embed import initialize
++        return initialize(self, super().init_device, v.parallel_config.data_parallel_rank, audit)
++
++class ScheduleAgreement:
++    """One main-thread vote for schedule errors and the phases required by any rank."""
++
++    def __init__(self, group):
++        self.group = group
++        self.flags = torch.zeros(4, dtype=torch.int32, device="cpu")
++
++    def set_phases(self, native, decode, serial):
++        self.flags[1], self.flags[2], self.flags[3] = int(native), int(decode), int(serial)
++
++    def agree(self, failed):
++        if failed:
++            self.flags.zero_()
++        self.flags[0] = int(failed)
++        dist.all_reduce(self.flags, op=dist.ReduceOp.MAX, group=self.group)
++        error, self.prefill, self.decode, self.serial = self.flags.tolist()
++        return bool(error)
++
++
++
++def native_subset(batch, ids):
++    """Filter request-aligned fields only. Keep allocator and connector events intact."""
++    old = batch.scheduled_cached_reqs
++    rows = [i for i, rid in enumerate(old.req_ids) if rid in ids]
++    def pick(items):
++        if len(items) != len(old.req_ids):
++            raise ValueError("Misaligned cached request state")
++        return [items[i] for i in rows]
++    cache = replace(old, req_ids=pick(old.req_ids),
++                    resumed_req_ids=old.resumed_req_ids & ids,
++                    all_token_ids={k: v for k, v in old.all_token_ids.items() if k in ids}, new_block_ids=pick(old.new_block_ids),
++                    new_token_ids=pick(old.new_token_ids) if old.new_token_ids else [],
++                    num_computed_tokens=pick(old.num_computed_tokens),
++                    num_output_tokens=pick(old.num_output_tokens))
++    def select(table):
++        return {k: v for k, v in table.items() if k in ids} if table is not None else None
++    sizes = select(batch.num_scheduled_tokens)
++    result = replace(batch, scheduled_cached_reqs=cache,
++                   scheduled_new_reqs=[r for r in batch.scheduled_new_reqs if r.req_id in ids],
++                   num_scheduled_tokens=sizes, total_num_scheduled_tokens=sum(sizes.values()),
++                   scheduled_spec_decode_tokens=select(batch.scheduled_spec_decode_tokens),
++                   partial_tail_offloads=select(batch.partial_tail_offloads),
++                   num_invalid_spec_tokens=select(batch.num_invalid_spec_tokens))
++    private = getattr(batch, "private_circle_metadata", None)
++    if private is not None:
++        result.private_circle_metadata = select(private)
++    return result
++
++
++
++"""Single-host test boundary. Preserve the original local Prefill batches and invoke the PD Worker unmodified."""
++from dataclasses import replace
++import time
++import torch
++import torch.distributed as dist
++from wzc_online.worker import NPUWorker, DeferredTokens, inspect_receipt
++from wzc_online.protocol import merge_output
++from dspark_kernel import rank_local_stage
++
++def _dummy_markov_backend():
++    """Check the bindings used by the local vLLM Ascend DSpark proposer."""
++    import hashlib
++    from pathlib import Path
++    from vllm_ascend.sample import autofuse_sampling as sampling
++    from vllm_ascend.spec_decode import llm_base_proposer as proposer
++    for module, expected in (
++        (sampling, "08da56ee86163b0ccee5b4243ee50eb7cb05d968f3892d2c78fc1fcbc62e436e"),
++        (proposer, "011c5182b7cefb5da04582fd48ef4b5262be4cacf2f86046175beaab36398976"),
++    ):
++        if hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest() != expected:
++            raise RuntimeError("Unexpected local DSpark source: " + module.__name__)
++    if proposer.markov_greedy_step is not sampling.markov_greedy_step:
++        raise RuntimeError("Unexpected local Markov binding")
++    return proposer, sampling.markov_greedy_step, sampling._markov_greedy_step_impl
++
++
++def _run_prefix_dummy(worker, run):
++    """The local DP companion has no consumer for its native draft tokens.
++
++    Keep the full forward, collectives and all K draft steps. Only the
++    one-row dummy uses Ascend's eager Markov function to avoid specializing
++    a new pair of static kernels for each draft position on the critical path.
++    """
++    from threading import get_ident
++    proposer, original, eager = worker._dummy_backend
++    owner = get_ident()
++    count = 0
++    wave = worker._wave_id + 1
++    rank = worker.online.rank
++    def dispatch(logits, idx, draft_token_ids, markov_embed, markov_bias):
++        nonlocal count
++        if get_ident() == owner and logits.shape[0] == 1:
++            count += 1
++            return eager(logits, idx, draft_token_ids, markov_embed, markov_bias)
++        return original(logits, idx, draft_token_ids, markov_embed, markov_bias)
++
++    # One foreground execution per Worker process. Background calls still
++    # see the original sampler. Never touch the shared dispatcher flags.
++    if proposer.markov_greedy_step is not original:
++        raise RuntimeError("Local Markov binding changed after initialization")
++    trace = not getattr(worker, "_dummy_reported", False)
++    if trace:
++        audit("prefix_dummy_enter", rank=rank, wave=wave)
++    start = time.monotonic_ns()
++    proposer.markov_greedy_step = dispatch
++    try:
++        run(worker)
++    finally:
++        proposer.markov_greedy_step = original
++    if trace or (count and not getattr(worker, "_dummy_eager_reported", False)):
++        audit("prefix_dummy_return", rank=rank, wave=wave, eager_steps=count,
++              elapsed_us=(time.monotonic_ns() - start) // 1000)
++        worker._dummy_reported = True
++        if count:
++            worker._dummy_eager_reported = True
++
++
++class Split:
++    def __init__(self):
++        self.waiting = {}
++        self.boundary = {}
++
++    def remove(self,batch):
++        for rid in batch.finished_req_ids:
++            self.waiting.pop(rid,None)
++            self.boundary.pop(rid,None)
++        if batch.preempted_req_ids or batch.scheduled_cached_reqs.resumed_req_ids:
++            raise RuntimeError("Preemption outside local benchmark")
++
++    def split(self,batch):
++        self.remove(batch)
++        cached=batch.scheduled_cached_reqs
++        for r in batch.scheduled_new_reqs:
++            if r.req_id in self.waiting or r.req_id in self.boundary:
++                raise ValueError("Duplicate local input")
++            self.waiting[r.req_id]=replace(r,block_ids=tuple(list(g) for g in r.block_ids))
++        for rid,extra,n in zip(cached.req_ids,cached.new_block_ids,cached.num_computed_tokens,strict=True):
++            if rid in self.waiting:
++                old=self.waiting[rid]
++                blocks=old.block_ids
++                if extra is not None:
++                    blocks=tuple(a+list(b) for a,b in zip(blocks,extra,strict=True))
++                self.waiting[rid]=replace(old,num_computed_tokens=n,block_ids=blocks)
++        native=set()
++        arrivals=[]
++        for rid,width in batch.num_scheduled_tokens.items():
++            r=self.waiting.get(rid)
++            if r is None:
++                if rid not in self.boundary:raise ValueError("Missing local prefix")
++                continue
++            pos=r.num_computed_tokens
++            end=len(r.prompt_token_ids)-1
++            if pos<end and pos+width<=end:
++                native.add(rid)
++            elif pos==end and width==1:
++                arrivals.append(self.waiting.pop(rid))
++                self.boundary[rid]=pos
++            else:
++                raise ValueError(("Unsupported native tail",pos,width,end))
++        if not native and not arrivals:
++            d=replace(batch)
++            p=None
++        else:
++            p=native_subset(batch,native) if native else None
++            d=native_subset(batch,batch.num_scheduled_tokens.keys()-native)
++            d.scheduled_cached_reqs=native_subset(batch,d.num_scheduled_tokens.keys()-{r.req_id for r in arrivals}).scheduled_cached_reqs
++            d.scheduled_new_reqs=arrivals
++        # SchedulerOutput attaches this field at runtime, outside the dataclass.
++        packets=getattr(batch,'private_circle_metadata',None)
++        if packets:
++            # The local producer has already executed up to N-1. The graph's
++            # own draft history starts here, just as in local first=True.
++            d.private_circle_metadata={rid:dict(v,draft_write_start=self.boundary[rid],bounded_replay_length=0)
++                                       for rid,v in packets.items() if rid in d.num_scheduled_tokens}
++            for r in arrivals:
++                packet=d.private_circle_metadata.get(r.req_id)
++                if packet and packet['confirmed_length']!=r.num_computed_tokens:
++                    raise ValueError("Unconfirmed local history")
++        return p,d
++
++class Combined(DeferredTokens):
++    def __init__(self,inner,order):
++        self.inner,self.order=inner,order
++    def get_output(self):
++        x=self.inner.get_output()
++        return merge_output(x,self.order,dict(zip(x.req_ids,x.sampled_token_ids,strict=True)))
++
++class GraphLocal(LocalCheck,OnlineWorker):
++    def initialize_from_config(self,config=None,**kw):
++        self._dummy_backend = _dummy_markov_backend()
++        self._split=Split()
++        self._local_ready={}
++        self._local_out=None
++        with torch.inference_mode(False):
++            self._local_vote=ScheduleAgreement(self.group)
++        if config is None:config=kw.pop('kv_cache_config')
++        result=super().initialize_from_config(config,**kw)
++        from d16_state import install
++        from prefix_guard import Handoff
++        self._handoff=Handoff()
++        install(self,audit)
++        self._transition_guard=True
++        return result
++
++    def _plan(self,batch,staged=None,join=None):
++        # Inside the existing all-rank preparation stage. Also cover the
++        # ordinary import when the optional early receipt has been invalidated.
++        if getattr(self,'_transition_guard',False) and batch.scheduled_new_reqs:
++            from prefix_guard import validate
++            validate(self,batch,audit)
++        return super()._plan(batch,staged,join)
++
++    def _bind_rows(self,rows,prepared=None):
++        if getattr(self,'_transition_guard',False):
++            from d16_state import refresh
++            refresh(self.online.request,rows)
++        result=super()._bind_rows(rows,prepared)
++        if getattr(self,'_transition_guard',False):
++            from prefix_guard import after_upload
++            self._verify_after_upload(rows)
++            after_upload(self,rows,audit)
++        return result
++
++    def _close_pipeline(self):
++        self._local_ready.clear()
++        return super()._close_pipeline()
++
++    def _poll(self,batch):
++        out=self._local_out
++        if out is None:
++            return super()._poll(batch)
++        self._local_out=None
++        return out
++
++    @torch.inference_mode()
++    def execute_model(self,scheduler_output):
++        from local_ready import invalidate
++        if not scheduler_output.total_num_scheduled_tokens:
++            self._local_ready.clear()
++        invalidate(self._local_ready,scheduler_output)
++        if getattr(self,'_transition_guard',False):
++            self._handoff.remove(scheduler_output.finished_req_ids)
++        if not scheduler_output.total_num_scheduled_tokens:
++            self._split.remove(scheduler_output)
++        return super().execute_model(scheduler_output)
++
++    def _wave(self,batch):
++        if batch is None and self.online is None:
++            raise RuntimeError("No online Worker")
++        local=d=None
++        start=time.time_ns()
++        vote=self._local_vote
++        with rank_local_stage(self.group,"local schedule",agreement=vote):
++            if batch is not None:
++                local,d=self._split.split(batch)
++            vote.set_phases(local is not None,bool(d and d.num_scheduled_tokens),False)
++        if vote.prefill:
++            with rank_local_stage(self.group,"local prefix drain",status=self._status):
++                self._drain()
++                if local is not None:self.online.request.routes.check_writes(local)
++            with rank_local_stage(self.group,"local prefix completion",status=self._status):
++                if local is None:
++                    _run_prefix_dummy(self, NPUWorker.execute_dummy_batch)
++                else:
++                    out=NPUWorker.execute_model(self,local)
++                    if out is None:out=NPUWorker.sample_tokens(self,None)
++                    if hasattr(out,'get_output'):out=out.get_output()
++                    inspect_receipt(out)
++                    if (set(out.req_ids)!=local.num_scheduled_tokens.keys() or any(out.sampled_token_ids)):
++                        raise ValueError("Unexpected native token on local prefix")
++                    self._local_out=merge_output(out,[],{})
++                    from local_ready import record
++                    # Local N-1 must be visible to the reset/import stream
++                    # before publishing a receipt, even after a mixed batch.
++                    if getattr(self,'_transition_guard',False):
++                        producer=torch.npu.current_stream()
++                        event=torch.npu.Event()
++                        event.record(producer)
++                        event.synchronize()
++                        if not event.query():raise RuntimeError("Incomplete local N-1")
++                        from prefix_guard import capture
++                        capture(self,local)
++                    record(self._local_ready,batch,local,self._split.waiting,self.online.stream)
++            audit("local_prefix",wave=self._wave_id+1,rank=self.online.rank,
++                  rows=len(local.num_scheduled_tokens) if local else 0,entered_ns=start)
++        try:
++            with delivery(self,d):
++                super()._wave(d)
++                if hasattr(self,'vllm_config') and hasattr(torch.npu,'mem_get_info'):
++                    n=len(d.num_scheduled_tokens) if d else 0
++                    if n>getattr(self,'_peak_width',-1) or self._wave_id%64==0:
++                        self._peak_width=max(n,getattr(self,'_peak_width',0))
++                        free,total=torch.npu.mem_get_info()
++                        audit("d16_memory",rank=self.online.rank,width=n,free=int(free),total=int(total),
++                            allocated=int(torch.npu.max_memory_allocated()),reserved=int(torch.npu.max_memory_reserved()))
++        finally:
++            if d is not None:
++                for row in d.scheduled_new_reqs:
++                    self._local_ready.pop(row.req_id,None)
++        if local is not None:
++            if self._local_out is not None:raise RuntimeError("Missed local receipt")
++            order=list(batch.num_scheduled_tokens)
++            result=self.pending
++            if isinstance(result,DeferredTokens):
++                self.pending=Combined(result,order)
++            else:
++                self.pending=merge_output(result,order,dict(zip(result.req_ids,result.sampled_token_ids,strict=True)))

@@ -1,0 +1,42 @@
+diff --git a/integration/overlay/wzc_online/decode_budget.py b/integration/overlay/wzc_online/decode_budget.py
+--- a/integration/overlay/wzc_online/decode_budget.py
++++ b/integration/overlay/wzc_online/decode_budget.py
+@@ -1,6 +1,6 @@
+ """Reserve shared V1 blocks before a D-side import. Does not allocate or change token counts."""
+ from functools import wraps
+-from .protocol import WIDTH
++from .protocol import DEFAULT_SLOTS as CAPACITY, WIDTH
+
+ def install(scheduler, prefix):
+     manager=scheduler.kv_cache_manager
+@@ -37,7 +37,7 @@
+         # the existing allocator and all generation reservations, even under
+         # pressure. 512 pages leave 64K tokens free on this 128-token layout.
+         standby = (getattr(scheduler, "_pd_receive_window", None) is not None
+-                   and count >= scheduler.max_num_running_reqs)
++                   and count >= CAPACITY)
+         spare = 512 if standby else 0
+         kwargs["reserved_blocks"]=existing+hold+incoming+spare
+         result=original(request,*args,**kwargs)
+diff --git a/integration/overlay/wzc_online/receive_window.py b/integration/overlay/wzc_online/receive_window.py
+--- a/integration/overlay/wzc_online/receive_window.py
++++ b/integration/overlay/wzc_online/receive_window.py
+@@ -1,5 +1,5 @@
+ """Limit asynchronous imports independently of running K5 rows (D consumer only)."""
+-from .protocol import validate_slots
++from .protocol import DEFAULT_SLOTS as CAPACITY
+
+
+ class ReceiveWindow:
+@@ -9,9 +9,9 @@
+     owned by vLLM. Only the fresh FCFS head can consume the extra credit.
+     """
+     def __init__(self, scheduler):
+-        if (validate_slots(scheduler.max_num_running_reqs) not in (5, 8)
++        if (scheduler.max_num_running_reqs != CAPACITY or CAPACITY != 5
+                 or scheduler.policy.name != "FCFS" or scheduler.connector is None
+                 or scheduler.is_encoder_decoder or scheduler.lora_config):
+-            raise RuntimeError("receive window requires a D5 or D8 FCFS consumer")
++            raise RuntimeError("receive window requires the D5 FCFS consumer")
+         self.scheduler = scheduler
+         self.retry = None

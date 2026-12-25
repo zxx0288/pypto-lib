@@ -1,0 +1,605 @@
+diff --git a/integration/overlay/wzc_online/buffers.py b/integration/overlay/wzc_online/buffers.py
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -10,6 +10,7 @@
+ import torch
+
+ from .kv import producers
++from .page_lease import budget, from_request, disjoint
+ from .transfer_four import DirectInputs, FAMILIES, PrivateReset, transfer
+ from .worker_routes import NativeRoutes, original_inputs
+ from .protocol import DEFAULT_SLOTS, VOCAB, WIDTH, validate_slots
+@@ -35,7 +36,9 @@
+     validate_slots(capacity)
+     import decode_fwd as abi
+     from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
+-    from pypto_serving.model.deepseek_v41.dspark_resources import DSparkResourceLayout, allocate_dspark_host_resources
++    from pypto_serving.model.deepseek_v41.dspark_resources import (
++        DSPARK_PADDED_ROWS, DSparkResourceLayout, allocate_dspark_host_resources,
++    )
+     from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
+     from pypto_serving.model.deepseek_v41.weight_loader import plan_layers
+     from rope_tables import prepare_decode_rope_tables
+@@ -46,7 +49,8 @@
+     groups = build_cache_groups(layers, context, dp_size=8, request_slots=capacity)
+     plan = plan_decode_cache_pools(layers, groups, max_seq_len=context, request_slots=capacity,
+                                    primary_num_blocks=groups[0].max_blocks_per_seq * capacity,
+-                                   abi=abi, max_prefill_tokens=min(context, 384))
++                                   abi=abi, max_prefill_tokens=min(context, 384),
++                                   private_history_pages=budget(capacity, context))
+     layout = DSparkResourceLayout(8, context, vocab_size=VOCAB)
+     resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
+     step = resources.decode_slot(0)
+@@ -59,7 +63,7 @@
+     values["c1a_index_block_table"] = values["target_c1a_table"]
+     values["qkv_rope_tables"] = prepare_decode_rope_tables(context).to(device)
+     values["draft_rope_table"] = values["qkv_rope_tables"][0]
+-    values["sample_logits_buf"] = torch.empty((64, VOCAB), dtype=torch.float32, device=device)
++    values["sample_logits_buf"] = torch.empty((DSPARK_PADDED_ROWS, VOCAB), dtype=torch.float32, device=device)
+     values["rank"] = rank
+     values["local_moe_tokens"] = values["attention_count"] = 0
+     values["draft_window_cache"] = torch.zeros((3, 48, 128, 1, 528), device=device, dtype=torch.uint8)
+@@ -220,6 +224,8 @@
+                 pages[width] = torch.arange(self.capacity * width, dtype=torch.int32, device="cpu").reshape(
+                     self.capacity, width
+                 )
++            if self.routes.pooled and name in _LONG_TABLES:
++                pages[width].fill_(-1)
+             self._page_tables.append((name, pages[width]))
+
+     def verify(self):
+@@ -276,10 +282,18 @@
+                 or self._reset_stream == torch.npu.current_stream()):
+             raise RuntimeError("Private reset has no independent slot or stream")
+         dirty = None if self._dirty_ends is None else self._dirty_ends[slot]
+-        if req is not None and PendingImport.source(req) is not None:
++        extent = None
++        if self.routes.pooled:
++            if req is None or req.key != inputs.key:
++                raise RuntimeError("Missing early owner")
++            extent = from_request(req,self.context)
++            # Other retiring slots may still have readers. Fall back to drained import.
++            if any(k != fence.owner and not disjoint(extent,v) for k,v in self.routes.leases.items()):
++                return
++        if worker is not None and req is not None and PendingImport.source(req) is not None:
+             self._start_import(worker, req, fence, inputs, event, dirty)
+             return
+-        reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty)
++        reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty, extent)
+         if event.query() or not self.routes.reserve_private(fence, inputs.key):
+             return
+         # No origin, donor or table is released. A failed write poisons the
+@@ -317,6 +331,7 @@
+                 src, self.values, self.plan, self.layers, req.slot, req.computed, self.context,
+                 allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
+                 direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
++                extent=from_request(req,self.context) if self.routes.pooled else None,
+                 hint=req.private.get(FIELD), decisions=pending.decisions)
+             pending.done.record(self._reset_stream)
+         pending.host_us = (time.perf_counter_ns() - begin) // 1000
+@@ -327,7 +342,9 @@
+             raise RuntimeError("Expected a new direct row")
+         # The unpublished request owns a snapshot, independent of V1's mutable tables.
+         req.blocks = tuple(tuple(group) for group in req.blocks)
+-        return DirectInputs(producers(worker, req), self.layers, req.key, req.computed)
++        item = DirectInputs(producers(worker, req), self.layers, req.key, req.computed)
++        item.extent = from_request(req,self.context) if self.routes.pooled else None
++        return item
+
+     def initialize(self, worker, req, anchor, requantize, *, impl=transfer, sources=None, staged=False, defer_checks=False, prepared=None):
+         if defer_checks and (not staged or impl is not transfer or "native_direct_complete" not in self.values):
+@@ -346,6 +363,21 @@
+         if self._binding is not None and any(key == req.key for key, _ in self._binding):
+             self._binding = None
+         self.routes.before_stage(req.key)
++        extent=None
++        if self.routes.pooled:
++            if impl is not transfer:
++                raise RuntimeError("D16 requires direct transfer")
++            extent=from_request(req,self.context)
++            if any(not disjoint(extent,v) for v in self.routes.leases.values()):
++                raise RuntimeError("D16 page lease overlaps live or staged request")
++            if prepared is not None and prepared.extent != extent:
++                raise RuntimeError("D16 lease changed during early preparation")
++            self.routes.leases[req.key]=extent
++            base,count=extent
++            for name,table in self._page_tables:
++                if name in _LONG_TABLES:
++                    table[req.slot].fill_(-1)
++                    table[req.slot,:count]=torch.arange(base,base+count,dtype=torch.int32,device="cpu")
+         self.owners[req.slot] = None
+         # Mooncake exports target KV, never local DSpark draft history.
+         draft_start = length
+@@ -354,7 +386,7 @@
+             sources = producers(worker, req)
+         decisions = []
+         # Keep the old conversion path available for byte comparisons.
+-        kwargs = {}
++        kwargs = {} if extent is None else {"extent":extent}
+         if prepared is not None:
+             if (impl is not transfer or prepared.key != req.key
+                     or "native_direct_complete" not in self.values):
+@@ -536,7 +568,7 @@
+                     tables["slot_ids"][row] = tables["generations"][row] = -1
+                 else:
+                     self._step_state.bind_request(self.rank, row, slot=slot, generation=generation)
+-            if slot == prior_slot:
++            if slot == prior_slot and (not self.routes.pooled or old[0] == new[0]):
+                 continue
+             first, last = min(first, row), row
+             dirty.update(_SLOT_TABLES)
+diff --git a/integration/overlay/wzc_online/decode_budget.py b/integration/overlay/wzc_online/decode_budget.py
+--- a/integration/overlay/wzc_online/decode_budget.py
++++ b/integration/overlay/wzc_online/decode_budget.py
+@@ -15,7 +15,7 @@
+         # Speculative lookahead plus a submitted but not yet reconciled step.
+         return pages(min(limit,req.num_prompt_tokens+req.max_tokens+2*WIDTH))
+     @wraps(original)
+-    def allocate(request,*args,**kwargs):
++    def native_allocate(request,*args,**kwargs):
+         # The native running path has no remote tokens. Never block its progress.
+         if not (kwargs.get("delay_cache_blocks") or kwargs.get("num_external_computed_tokens",0)>0):
+             return original(request,*args,**kwargs)
+@@ -51,4 +51,25 @@
+             prefix.event("d_budget_admit",request,owners=count,running=len(getattr(scheduler,"running",())),own=incoming,other=hold,
+                          native=existing,spare=spare,free=manager.block_pool.get_num_free_blocks())
+         return result
++    from .page_lease import Reservations, budget
++    if not budget(getattr(scheduler, "max_num_running_reqs", None),limit):
++        manager.allocate_slots=native_allocate
++        return
++    pool=scheduler._ax_pool=Reservations(limit)
++    @wraps(original)
++    def allocate(request,*args,**kwargs):
++        rid=request.request_id
++        # This also covers an entirely local prefix and readmission.
++        proposal=pool.proposal(request,table.req_to_blocks)
++        if proposal is None:
++            if table.req_to_blocks.get(rid):
++                raise RuntimeError("Lost running D16 reservation")
++            if not getattr(request,"_ax_page_wait",False):
++                prefix.event("d16_page_wait",request,held=len(pool.held))
++                request._ax_page_wait=True
++            return None
++        result=native_allocate(request,*args,**kwargs)
++        if result is not None:
++            pool.held[rid]=proposal
++        return result
+     manager.allocate_slots=allocate
+diff --git a/integration/overlay/wzc_online/page_lease.py b/integration/overlay/wzc_online/page_lease.py
+new file mode 100644
+--- /dev/null
++++ b/integration/overlay/wzc_online/page_lease.py
+@@ -0,0 +1,78 @@
++"""D16 private history reservations. CPU only, one namespace per DP rank."""
++from dataclasses import replace
++FIELD = "_ax_d16_extent_v1"
++
++def budget(slots, context):
++    return 6*((context+127)//128) if slots == 16 and context >= 4096 else None
++
++def demand(prompt, output, context):
++    if any(type(x) is not int or x < 1 for x in (prompt, output, context)) or prompt > context:
++        raise ValueError("Invalid request bounds")
++    return (min(context,prompt+output+12)+127)//128
++
++def disjoint(a,b):
++    return a[0]+a[1] <= b[0] or b[0]+b[1] <= a[0]
++
++def check(extent, need, context):
++    if not isinstance(extent,(tuple,list)) or len(extent)!=2:
++        raise ValueError("Missing D16 page lease")
++    base, size = extent
++    if (type(base) is not int or type(size) is not int or base<0 or
++            not 0 < need <= size <= (context+127)//128 or base+size > budget(16,context)):
++        raise ValueError("D16 lease out of range")
++    return base,size
++
++def from_request(req, context):
++    return check((req.private or {}).get(FIELD),demand(len(req.prompt),req.remaining,context),context)
++
++class Reservations:
++    """Bounded first-fit. No moves, compaction or sharing of live extents."""
++    def __init__(self, context):
++        self.context = context
++        self.total = budget(16,context)
++        self.held = {}
++
++    def proposal(self, req, native):
++        # V1 owns cancellation and preemption. Reclaim only after its native
++        # allocation has gone. Worker separately checks the read fence.
++        for rid in list(self.held):
++            if not native.get(rid):
++                del self.held[rid]
++        n=demand(req.num_prompt_tokens,req.max_tokens,self.context)
++        if req.request_id in self.held:
++            return check(self.held[req.request_id],n,self.context)
++        lo=0
++        for base,size in sorted(self.held.values()):
++            if base-lo >= n:
++                return lo,n
++            lo=base+size
++        return (lo,n) if self.total-lo >= n else None
++
++def remap(plan, records, leases, context):
++    """Shift complete-page IDs to the residue used by both MLA and split_score.
++    Reindex uses absolute physical IDs, including a zero lookup for each tail.
++    """
++    if not plan.republish:
++        return plan
++    width=(context+127)//128
++    tables=[list(t) for t in plan.tables]
++    lookup=[0]*(budget(16,context)+1)
++    spans=[]
++    shifts=[0]*len(plan.complete)
++    for row,(key,prompt,history,epoch) in enumerate(records):
++        start,size=check(leases[key],(prompt+128)//128,context)
++        if any(not disjoint((start,size),other) for other in spans):
++            raise RuntimeError("Overlapping D16 route extents")
++        spans.append((start,size))
++        n=prompt//128
++        if n!=plan.complete[row] or any(len(ids)!=n for ids in history):
++            raise ValueError("Inconsistent D16 route")
++        shift=start%width
++        shifts[row]=shift
++        for table in tables:
++            ids=table[row]
++            if shift:
++                table[row]=ids[-shift:]+ids[:-shift]
++        lookup[start:start+n]=history[3]
++    return replace(plan,tables=tuple(map(tuple,tables)),lookup_rows=(tuple(lookup),),
++                   shifts=tuple(shifts),lookup_ranges=((0,len(lookup)),))
+diff --git a/integration/overlay/wzc_online/prefix_scheduler.py b/integration/overlay/wzc_online/prefix_scheduler.py
+--- a/integration/overlay/wzc_online/prefix_scheduler.py
++++ b/integration/overlay/wzc_online/prefix_scheduler.py
+@@ -136,6 +136,15 @@
+     def schedule(self, *args, **kwargs):
+         result = super().schedule(*args, **kwargs)
+         private = getattr(result, "private_circle_metadata", None)
++        pool = getattr(self,"_ax_pool",None)
++        if pool is not None:
++            from .page_lease import FIELD as LEASE
++            initial = [row.req_id for row in result.scheduled_new_reqs]
++            initial.extend(result.scheduled_cached_reqs.resumed_req_ids)
++            for rid in initial:
++                if not private or rid not in private or rid not in pool.held:
++                    raise RuntimeError("Missing D16 reservation at dispatch")
++                private[rid][LEASE] = pool.held[rid]
+         if private:
+             for row in result.scheduled_new_reqs:
+                 req = self.requests.get(row.req_id)
+diff --git a/integration/overlay/wzc_online/protocol.py b/integration/overlay/wzc_online/protocol.py
+--- a/integration/overlay/wzc_online/protocol.py
++++ b/integration/overlay/wzc_online/protocol.py
+@@ -5,7 +5,7 @@
+ from .wire_prompt import WirePrompt
+ from dataclasses import dataclass, replace
+
+-DEFAULT_SLOTS, GRAPH_SLOTS, WIDTH, VOCAB = 5, 10, 6, 129280
++DEFAULT_SLOTS, GRAPH_SLOTS, WIDTH, VOCAB = 5, 16, 6, 129280
+
+
+ def validate_slots(value):
+@@ -17,7 +17,7 @@
+ def service_slots(config):
+     scheduler = config.scheduler_config
+     slots = validate_slots(scheduler.max_num_seqs)
+-    if scheduler.max_num_batched_tokens < slots * WIDTH:
++    if scheduler.max_num_batched_tokens < slots * (WIDTH + 4):
+         raise ValueError("Insufficient token budget for a full K5 step")
+     return slots
+ _PRIVATE_LAYOUT = ("allocation_handle", "draft_write_start", "layout_version", "pool_type",
+@@ -647,6 +647,6 @@
+     if (spec.rejection_sample_method != 'standard'
+             or getattr(spec,'synthetic_acceptance_rates',None) is not None
+             or getattr(spec,'synthetic_acceptance_length',None) is not None
+-            or os.environ.get('DSPARK_V41_SHA256') != "898623133ccf5ed08943736366a40aedb71c236bcea9e84d343bb9c7129ec919"):
++            or os.environ.get('DSPARK_V41_SHA256') != "118f425100677ad36ee7c0c2882510a2a07fd3884cf35548320ceb1540afa190"):
+         raise ValueError("Expected real DSpark K5 with pinned verification graph")
+     print("REAL_DSPARK_K5 standard",flush=True)
+diff --git a/integration/overlay/wzc_online/receive_window.py b/integration/overlay/wzc_online/receive_window.py
+--- a/integration/overlay/wzc_online/receive_window.py
++++ b/integration/overlay/wzc_online/receive_window.py
+@@ -9,10 +9,10 @@
+     owned by vLLM. Only the fresh FCFS head can consume the extra credit.
+     """
+     def __init__(self, scheduler):
+-        if (validate_slots(scheduler.max_num_running_reqs) not in (5, 8)
++        if (validate_slots(scheduler.max_num_running_reqs) not in (5, 8, 16)
+                 or scheduler.policy.name != "FCFS" or scheduler.connector is None
+                 or scheduler.is_encoder_decoder or scheduler.lora_config):
+-            raise RuntimeError("receive window requires a D5 or D8 FCFS consumer")
++            raise RuntimeError("receive window requires a D5, D8 or D16 FCFS consumer")
+         self.scheduler = scheduler
+         self.retry = None
+
+diff --git a/integration/overlay/wzc_online/route_tables.py b/integration/overlay/wzc_online/route_tables.py
+--- a/integration/overlay/wzc_online/route_tables.py
++++ b/integration/overlay/wzc_online/route_tables.py
+@@ -17,6 +17,7 @@
+     row_ranges: Ranges
+     lookup_ranges: Ranges
+     republish: bool
++    shifts: tuple = ()
+
+     def lookup_data(self, first, end):
+         """Return only the native C1A IDs needed for one coalesced upload."""
+@@ -161,7 +162,8 @@
+             if self.trim:
+                 # Keep identity and lease changes even when no upload is needed.
+                 # Validated equal histories imply equal complete counts and padding.
+-                row_ranges = _trim(row_ranges, lambda i: ordered[i].history == self._rows[i].history)
++                row_ranges = _trim(row_ranges, lambda i: ordered[i].history == self._rows[i].history and
++                                   (not getattr(self,"pooled",False) or ordered[i] is self._rows[i]))
+                 lookup_ranges = _trim(lookup_ranges, lambda i: slots[i].history[3] == self._slots[i].history[3],
+                                       self.span)
+         tables = tuple(tuple(item.padded[k] for item in ordered) for k in range(4))
+diff --git a/integration/overlay/wzc_online/transfer_four.py b/integration/overlay/wzc_online/transfer_four.py
+--- a/integration/overlay/wzc_online/transfer_four.py
++++ b/integration/overlay/wzc_online/transfer_four.py
+@@ -289,17 +289,22 @@
+ class PrivateReset:
+     """Single-use receipt for zeroing only private addresses of one new slot."""
+
+-    def __init__(self, values, plan, key, length, context, dirty_end):
++    def __init__(self, values, plan, key, length, context, dirty_end, extent=None):
+         slot = key[1]
+         if (not 0 <= slot < plan.request_slots or not 0 <= length < context
+                 or dirty_end is not None and (type(dirty_end) is not int or not 0 <= dirty_end <= context)):
+             raise ValueError("Invalid private reset bounds")
+         self.values, self.plan = values, plan
+-        self.bounds = (key, length, context, dirty_end)
++        self.bounds = (key, length, context, dirty_end, extent)
+         self.done = None
+         self.ready = False
+         span = (context + PAGE - 1) // PAGE
+         clear = span if dirty_end is None else (dirty_end + PAGE - 1) // PAGE
++        base = slot * span
++        if extent is not None:
++            from .page_lease import check
++            base,span = check(extent,(length+128)//128,context)
++            clear = span
+         draft = values["draft_window_cache"]
+         if (draft.ndim != 5 or draft.shape[0] != 3 or draft.shape[1] < 3 * plan.request_slots
+                 or draft.shape[2:] != (PAGE, 1, 528) or draft.dtype != torch.uint8
+@@ -314,9 +319,9 @@
+                 target = _source_view(values[name], shapes, j)
+                 rows = target.shape[1]
+                 if (not target.is_contiguous() or rows not in (64, 128)
+-                        or len(target) < plan.request_slots * span or target.device != draft.device):
++                        or len(target) < base + span or target.device != draft.device):
+                     raise ValueError("Invalid private page layout")
+-                table = target[slot * span:(slot + 1) * span].view(torch.uint8).view(span * rows, -1)
++                table = target[base:base + span].view(torch.uint8).view(span * rows, -1)
+                 part = _clear_range(name, table, length * rows // PAGE, clear * rows)
+                 if part.numel():
+                     parts.append(part)
+@@ -338,9 +343,9 @@
+         self.done.synchronize()
+         self.ready = True
+
+-    def consume(self, values, plan, key, length, context, dirty_end):
++    def consume(self, values, plan, key, length, context, dirty_end, extent=None):
+         if (not self.ready or values is not self.values or plan is not self.plan
+-                or self.bounds != (key, length, context, dirty_end)):
++                or self.bounds != (key, length, context, dirty_end, extent)):
+             raise RuntimeError("Private reset no longer matches this request")
+         self.ready = False
+
+@@ -373,7 +378,7 @@
+         return {**src, **self.frozen}, self.bindings
+
+
+-def transfer(src, values, plan, layers, slot, length, context, *, allow_requantize=False, draft_start=0, metrics=None, packed=None, hint=None, decisions=None, dirty_end=None, direct_history=False, validated=None, defer_checks=False, prepared=None):
++def transfer(src, values, plan, layers, slot, length, context, *, allow_requantize=False, draft_start=0, metrics=None, packed=None, hint=None, decisions=None, dirty_end=None, direct_history=False, validated=None, defer_checks=False, prepared=None, extent=None):
+     if defer_checks and not direct_history:
+         raise ValueError("Grouped checks require direct native reads")
+     if not (0 <= slot < plan.request_slots and 0 <= length <= context):
+@@ -387,6 +392,14 @@
+     # Only the suffix *proven zero* by the previous import + bounded K5
+     # writes is omitted. Round up to whole pages for both C1A and C2A.
+     clear_pages = span if dirty_end is None else (dirty_end + PAGE - 1) // PAGE
++    base = slot * span
++    if extent is not None:
++        from .page_lease import check
++        if not direct_history or packed is not None:
++            raise ValueError("D16 requires leased native pages")
++        base,span = check(extent,(length+128)//128,context)
++        # An extent can have belonged to a different slot. Never trust its dirty end.
++        clear_pages = span
+     sources = [l.layer_id for l in layers if l.kv_source == l.layer_id]
+     rings = [l.layer_id for l in layers if l.mode == "c2a_full"]
+     keys = ({("window", i) for i in range(len(layers))} | {("draft", i) for i in range(3)}
+@@ -403,7 +416,7 @@
+         if prepared.reset is not None:
+             if draft_start != length:
+                 raise RuntimeError("Cannot reset a live draft")
+-            prepared.reset.consume(values, plan, prepared.key, length, context, dirty_end)
++            prepared.reset.consume(values, plan, prepared.key, length, context, dirty_end, extent)
+             cleared = True
+     else:
+         if direct_history:
+@@ -486,9 +499,9 @@
+             target = pool(name, j)
+             rows = target.shape[1]
+             live = length * rows // PAGE
+-            if rows not in (64, 128) or len(target) < plan.request_slots * span:
++            if rows not in (64, 128) or len(target) < base + span:
+                 raise ValueError("Incompatible compressed page geometry")
+-            dest = target[slot * span:(slot + 1) * span].view(torch.uint8).view(span * rows, -1)
++            dest = target[base:base + span].view(torch.uint8).view(span * rows, -1)
+             # Only the immutable complete prefix can survive a slot change.
+             # The previous partial page and generated suffix are never reused.
+             if name == "compressed_cache_pool":
+diff --git a/integration/overlay/wzc_online/worker.py b/integration/overlay/wzc_online/worker.py
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -174,6 +174,11 @@
+                 raise RuntimeError("Cannot account deferred graph memory after capture")
+             budget = remaining(available, used, dspark_ring_heap("host_build_graph"))
+             self.available_kv_cache_memory_bytes = budget.native
++        if self.ledger.capacity == 16 and self.ledger.context == 1048576:
++            if self.online.request.routes.pooled != 49152:
++                raise RuntimeError("D16 private pool not active")
++            audit("d16_pool", rank=self.online.rank, pages=49152, context=1048576,
++                  limit_bytes=budget.native, geometry="physical_mod_v1")
+         audit("resident", rank=self.online.rank, capacity=self.ledger.capacity, device_bytes=used, initial_budget=available,
+               deferred_graph_bytes=budget.deferred, native_budget=budget.native, allocated_delta=torch.npu.memory_allocated()-allocated,
+               reserved_delta=torch.npu.memory_reserved()-reserved, peak_allocated=torch.npu.max_memory_allocated())
+@@ -372,6 +377,11 @@
+                 break
+             inputs[req.key] = request.prepare_inputs(self, req)
+         shadow = None
++        if request.routes.pooled:
++            from .page_lease import from_request, disjoint
++            extents=[from_request(r,request.context) for r in arrivals]
++            if any(not disjoint(x,y) for i,x in enumerate(extents) for y in extents[:i]):
++                raise RuntimeError("Overlapping early D16 leases")
+         if inputs and not self._flight.done():
+             early = _EARLY_IMPORT and (len(arrivals) == 1 or request.check_import_batch(arrivals))
+             if _SHADOW and len(inputs) == len(arrivals):
+@@ -384,7 +394,7 @@
+                     if early:
+                         request.start_private_reset(fence, item, self._settle_event, worker=self, req=req)
+                     else:
+-                        request.start_private_reset(fence, item, self._settle_event)
++                        request.start_private_reset(fence, item, self._settle_event, req=req)
+         return PendingJoin(fences, clone, poll, rows, arrivals, tuple(batch.num_scheduled_tokens.items()),
+                            inputs, shadow)
+
+diff --git a/integration/overlay/wzc_online/worker_routes.py b/integration/overlay/wzc_online/worker_routes.py
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -11,6 +11,7 @@
+
+ import torch
+ from .binding import raw_pages
++from .page_lease import budget, remap, from_request, disjoint
+ from .route_tables import RoutePlanner
+
+ LAYERS = (2, 8, 14, 20)
+@@ -81,7 +82,7 @@
+         self.pending = True
+         dest.copy_(self.host[name][first:end], non_blocking=True)
+
+-    def copy_history(self, name, first, end, padded, complete):
++    def copy_history(self, name, first, end, padded, complete, shifts=()):
+         """Pack only live page IDs, still transferring the entire dirty rows.
+
+         RoutePlanner supplies one strictly positive ID per complete page and a
+@@ -98,6 +99,15 @@
+             n = complete[row]
+             if not 0 <= n <= width or len(padded[row]) != width:
+                 raise ValueError("Invalid native history row")
++            if shifts and shifts[row]:
++                start = shifts[row]
++                stop = min(width,start+n)
++                mirror[row].fill(0)
++                mirror[row,start:stop] = padded[row][start:stop]
++                if n > stop-start:
++                    wrap = n - (stop-start)
++                    mirror[row,:wrap] = padded[row][:wrap]
++                continue
+             if n:
+                 mirror[row, :n] = padded[row][:n]
+             if n != width:
+@@ -218,9 +228,13 @@
+         self.watches = []
+         span = (context + 127) // 128
+         table_rows = len(values["target_c1a_table"])
+-        if table_rows < capacity or private_pages < capacity * span:
++        self.pooled = budget(capacity,context)
++        self.leases = {}
++        if self.pooled and private_pages != self.pooled+1:
++            raise ValueError("Wrong physical D16 history capacity")
++        if table_rows < capacity or private_pages < (self.pooled or capacity * span):
+             raise ValueError("Insufficient graph capacity")
+-        if device.type == "npu" and (table_rows != 10 or not 1 <= capacity <= table_rows):
++        if device.type == "npu" and (table_rows != 16 or not 1 <= capacity <= table_rows):
+             raise ValueError("Wrong K5 rank geometry")
+         for family in ("target_c1a_table", "target_c2a_table"):
+             t = values[family]
+@@ -263,6 +277,9 @@
+             if any(end > next_start for (_, end), (next_start, _) in zip(spans, spans[1:])):
+                 raise ValueError("Overlapping native source slots")
+         self.planner = RoutePlanner(self.context, self.capacity, tuple(len(t) for t in raw))
++        if self.pooled:
++            # Equal native histories can have different offsets after a move.
++            self.planner.pooled = True
+         self.raw = raw
+         self.watches = watches
+         for layer, t in zip(LAYERS, raw, strict=True):
+@@ -377,6 +394,7 @@
+                 raise RuntimeError("Stale survivor release")
+             for key in retiring:
+                 self.live.pop(key)
++                self.leases.pop(key,None)
+                 self.protected.pop(key)
+
+     def preview_retirement(self, owner, issued, retiring=None):
+@@ -464,6 +482,7 @@
+                 self.generation += 1
+                 self.active = ()
+             self.live.pop(key, None)
++            self.leases.pop(key, None)
+             self.protected.pop(key, None)
+
+     def prebind(self, rows):
+@@ -514,13 +533,12 @@
+             bank["target_c1a_table"] = self.values["target_c1a_table"]
+             self.back = TableUpload(bank, TABLES)
+
+-    @staticmethod
+-    def _upload_plan(upload, plan):
++    def _upload_plan(self, upload, plan):
+         for first, end in plan.row_ranges:
+             for layer, table in zip(LAYERS, plan.tables, strict=True):
+                 name = f"native_history_{layer}"
+                 if isinstance(upload, TableUpload):
+-                    upload.copy_history(name, first, end, table, plan.complete)
++                    upload.copy_history(name, first, end, table, plan.complete, plan.shifts)
+                 else:
+                     upload.copy(name, first, end, table[first:end])
+             upload.copy("native_direct_complete", first, end, plan.complete[first:end])
+@@ -562,6 +580,10 @@
+                 records.append((req.key, req.computed, history, epoch))
+         # Do not hold the readback lock across planning or upload.
+         plan = planner.update(records)
++        if self.pooled:
++            future = {r.key:(self.leases[r.key] if r.bound else from_request(r,self.context)) for r in rows}
++            plan = remap(plan,records,future,self.context)
++            records = [(item,future[item[0]]) for item in records]
+         if not plan.republish or event.query():
+             return None
+         back = self.back
+@@ -579,11 +601,15 @@
+         """Check all provisional records before publishing even the first owner."""
+         if self.shadow is not None:
+             records = tuple(self.live[r.key] if r.bound else self.pending[r.key] for r in rows)
++            if self.pooled:
++                records = tuple((item,self.leases[item[0]]) for item in records)
+             if (self.reads or self.generation != self.shadow.generation or records != self.shadow.records):
+                 raise RuntimeError("Unexpected batch for the staging bank")
+
+     def _publish_shadow(self, records):
+         shadow = self.shadow
++        if self.pooled:
++            records = tuple((item,self.leases[item[0]]) for item in records)
+         if (self.reads or shadow.generation != self.generation or shadow.records != records):
+             raise RuntimeError("Staged native page table is stale or still in use")
+         self.upload.check_stream()
+@@ -613,6 +639,8 @@
+                         return False
+                     if self.reads:
+                         raise RuntimeError("Cannot upload over a live page table")
++                    if self.pooled:
++                        plan = remap(plan, [self.live[k] for k in owners], self.leases, self.context)
+                     self._upload_plan(self.upload, plan)
+             except BaseException:
+                 self.failed = True
+@@ -656,4 +684,5 @@
+             self.pending.clear()
+             self.protected.clear()
+             self.live.clear()
++            self.leases.clear()
+             self.active = ()

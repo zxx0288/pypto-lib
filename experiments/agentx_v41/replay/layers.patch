@@ -1,0 +1,250 @@
+diff --git a/ordered_input.py b/ordered_input.py
+--- a/ordered_input.py
++++ b/ordered_input.py
+@@ -12,7 +12,12 @@
+     blocks=[]
+     for kind in ('warm','prime','base'):
+         rows=[(f'{kind}-{rank}-{q[2]}',7100+i,q[3],q[4]) for i,q in enumerate(plan) if q[:2]==[rank,kind]]
+-        if kind=='base':rows=rows[:clients]
++        if kind=='base':
++            for j in (0,100):
++                block=[(k,7148+rank+8*(i%100),n,l) for k,_,n,l in rows for i in [int(k.split('-')[-1])] if j<=i<j+8]
++                assert len(block)==8
++                blocks.append(block)
++            continue
+         if not rows:raise ValueError('Empty group')
+         blocks.append(rows)
+     return blocks[:2]+[[(f'warm-{rank}-{9000+j}',910000+8*(9000+j)+rank,n,8)] for j,n in enumerate((97,1537))]+blocks[2:]
+diff --git a/pre_trace.py b/pre_trace.py
+new file mode 100644
+--- /dev/null
++++ b/pre_trace.py
+@@ -0,0 +1,59 @@
++"""Isolated diagnostic only. Never return a shadow result to the worker."""
++import os,re,json,hashlib
++from pathlib import Path
++from contextlib import contextmanager
++@contextmanager
++def observe(worker,batch):
++    selected={}
++    for rid in batch.num_scheduled_tokens:
++        m=re.search(r'cmpl-(base-\d+-\d+)',rid)
++        if m:selected[rid]=m[1]
++    if not selected:
++        yield
++        return
++    from prefill_probe import trace
++    with trace(worker,batch,selected,window=32) as data:
++        yield
++    if data['geometry'] or data['skipped']:
++        k=hashlib.sha256(str(sorted(selected)).encode()).hexdigest()[:15]
++        data['points']=[[*k,v] for k,v in data['points'].items()]
++        name=f"pretrace-{worker.online.rank}-{worker._wave_id}-{k}.json"
++        (Path(os.environ['job'])/'traces'/name).write_text(json.dumps(data))
++def pages(cache,table,row,upto):
++    # Gather only valid pages. All cache reads happen before leaving the operator.
++    if cache is None or table is None or cache.ndim<3 or table.ndim!=2:return
++    size=cache.shape[1]
++    ids=table[row,:(upto+size-1)//size].detach().cpu().long()
++    if not ids.numel() or ids.numel()*size<upto or ids.min()<0 or ids.max()>=cache.shape[0]:return
++    import torch
++    raw=cache.detach().view(torch.uint8)
++    return raw.index_select(0,ids.to(cache.device)).contiguous().cpu().reshape(-1,raw[0,0].numel())[:upto]
++def details(name,kw,slices,order,points,layer,digest,skipped):
++    if layer not in (2,8) or not slices:return
++    import torch
++    qsl=kw.get('cu_seqlens_q')
++    if qsl is None:return
++    bounds=qsl.detach().cpu().reshape(-1).tolist()
++    for tag,lo,hi,pos in slices:
++        row=next((i for i,(a,b) in enumerate(zip(bounds,bounds[1:])) if a<=lo<hi<=b),None)
++        if row is None:
++            skipped.append((layer,name+' bounds',bounds));continue
++        def record(label,v):
++            points[tag,pos,layer,label]=digest(v)
++        for label,c,t in ([('qli.k','k','block_table'),('qli.ks','descale_k','block_table')] if name=='qli' else [('mla.cmp','source_cache','cmp_block_table'),('mla.win','win_kv','win_block_table')]):
++            cache=kw.get(c)
++            if cache is None:continue
++            if label=='mla.win':
++                ix=kw['win_indices'][lo:hi].detach().cpu().long().reshape(hi-lo,-1)
++                n=int(ix.max())+1
++            else:n=(pos+hi-lo)//2
++            raw=pages(cache,kw.get(t),row,n)
++            if raw is None:
++                skipped.append((layer,label,list(cache.shape)));continue
++            if label=='mla.win':
++                values=raw[ix[ix>=0].unique(sorted=True)]
++                record(label,values)
++                record(label+'.relative',torch.where(ix<0,ix,ix-ix.max(-1,keepdim=True).values))
++            else:
++                record(label,raw)
++        order.append((name,tag,lo,hi,pos,row,bounds))
+diff --git a/prefill_probe.py b/prefill_probe.py
+new file mode 100644
+--- /dev/null
++++ b/prefill_probe.py
+@@ -0,0 +1,117 @@
++"""Opt-in diagnostics in an isolated single-thread eager GraphLocal worker.
++Not installed by importing. No writes to cache, request state or the model.
++Pass the selected request IDs explicitly. Records are local handles and hashes only.
++"""
++from contextlib import contextmanager,ExitStack
++from unittest.mock import patch
++import hashlib
++import torch
++
++def key(t):
++    x=t.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
++    return hashlib.sha256(x.numpy().tobytes()).hexdigest()[:32]
++
++@contextmanager
++def trace(worker,batch,selected,*,types=None,window=128):
++    live=types is None
++    from pre_trace import details
++    result={'row_order':[],'points':{},'skipped':[],'geometry':[]}
++    widths=dict(batch.num_scheduled_tokens)
++    if not set(widths).intersection(selected):
++        yield result
++        return
++    if types is None:
++        from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer as Layer
++        from vllm_ascend.attention.dsa_v41 import DeepseekV41EagerAttentionImpl as Impl
++        from vllm_ascend.models.deepseek_v41 import indexer
++    else:Layer,Impl,indexer=types
++    old,hc,post=Layer.forward,Layer.hc_pre,Layer.hc_post
++    mla,scatter,qli=Impl._sparse_mla_attention,Impl._scatter_swa_kv,indexer.quant_lightning_indexer
++    n=sum(widths.values())
++    slices=[]
++    state=[None,0,0]
++    def setup(positions):
++        order=list(worker.model_runner.input_batch.req_ids)
++        order=[r for r in order if r in widths]
++        if len(order)!=len(widths) or set(order)!=set(widths):raise ValueError('native row mapping')
++        offset=0
++        for rid in order:
++            w=widths[rid]
++            if rid in selected:
++                req=worker._split.waiting[rid]
++                start=int(req.num_computed_tokens)
++                end=len(req.prompt_token_ids)-1
++                first=start
++                if start+w>end:raise ValueError(("not native prefill",start,w,end))
++                if first<start+w:
++                    lo=offset+first-start;hi=offset+w
++                    if positions.reshape(-1)[lo:hi].cpu().tolist()!=list(range(first,start+w)):raise ValueError('position alignment')
++                    slices.append((selected[rid],lo,hi,first))
++                    result.setdefault('layout',[]).append((selected[rid],lo,hi,first,n))
++            offset+=w
++    def take(name,t):
++        j=state[0]
++        if j is None or j>9 or not slices or t is None:return
++        # Only sample when the leading axis has been matched against the native batch.
++        if not torch.is_tensor(t) or t.ndim==0 or len(t)<n:
++            result['skipped'].append((j,name,list(t.shape) if torch.is_tensor(t) else None))
++            return
++        for tag,lo,hi,pos in slices:
++            label=(tag,pos,j,name)
++            if label in result['points']:raise ValueError(('duplicate measurement',label))
++            result['points'][label]=key(t[lo:hi])
++    def forward(self,positions,hidden_states,pre_mix,*args,**kw):
++        if self.layer_idx>9:return old(self,positions,hidden_states,pre_mix,*args,**kw)
++        if self.layer_idx==0:setup(positions)
++        if not slices:return old(self,positions,hidden_states,pre_mix,*args,**kw)
++        state[:]=[self.layer_idx,0,0]
++        try:
++            take('input',hidden_states);take('mix',pre_mix)
++            with ExitStack() as hooks:
++                for label,module in [('norm1',self.input_layernorm),('norm2',self.post_attention_layernorm)]:
++                    def tapped(module,inputs,out,label=label):
++                        take(label,out[0] if isinstance(out,tuple) else out)
++                    hooks.callback(module.register_forward_hook(tapped).remove)
++                return old(self,positions,hidden_states,pre_mix,*args,**kw)
++        finally:state[0]=None
++    def before(self,x,*args,**kw):
++        if state[0] is None:return hc(self,x,*args,**kw)
++        part=['attn','ffn'][state[1]];state[1]+=1
++        result['geometry'].append((state[0],part,len(x),n))
++        v=hc(self,x,*args,**kw)
++        for label,t in zip(('y','post','comb','pre'),v,strict=True):take(part+'.'+label,t)
++        return v
++    def after(self,x,*args,**kw):
++        if state[0] is None:return post(self,x,*args,**kw)
++        part=['attention','moe'][state[2]];state[2]+=1
++        take(part,x)
++        v=post(self,x,*args,**kw)
++        take(part+'.residual',v)
++        return v
++    def project(self,attn,kv,*args,**kw):
++        take('kv.before_write',kv)
++        return scatter(self,attn,kv,*args,**kw)
++    def select(*args,**kw):
++        for label in ('q','w','descale_q'):take('qli.'+label,kw.get(label))
++        v=qli(*args,**kw)
++        if live:details('qli',kw,slices,result['row_order'],result['points'],state[0],key,result['skipped'])
++        take('qli.indices',v[0])
++        if state[0] in (2,8):take('qli.set',v[0].detach().cpu().sort(-1).values)
++        return v
++    def flash(self,attn,q,**kw):
++        take('mla.q',q);take('mla.window',kw.get('win_indices'))
++        idx=kw.get('cmp_indices')
++        take('mla.indices',idx)
++        if idx is not None and state[0] is not None:take('mla.set',idx.detach().cpu().sort(-1).values)
++        v=mla(self,attn,q,**kw)
++        take('mla.output',v)
++        if live and state[0] in (2,8) and slices and len(q)>=n:
++            details('mla',kw,slices,result['row_order'],result['points'],state[0],key,result['skipped'])
++
++        return v
++    with patch.object(Layer,'forward',forward),patch.object(Layer,'hc_pre',before),patch.object(Layer,'hc_post',after),patch.object(Impl,'_sparse_mla_attention',flash),patch.object(Impl,'_scatter_swa_kv',project),patch.object(indexer,'quant_lightning_indexer',select):
++        yield result
++
++def compare(a,b):
++    if not a or set(a)!=set(b):raise ValueError('incomplete observations')
++    return sorted((k for k in a if a[k]!=b[k]),key=lambda x:(x[2],x[1],x[3]))
+diff --git a/prepare.py b/prepare.py
+--- a/prepare.py
++++ b/prepare.py
+@@ -46,5 +46,16 @@
+         q=dict(model='deepseek-v41',prompt=ids,max_tokens=limit,temperature=1.0,top_p=1.,ignore_eos=False,stream=True,stream_options={'include_usage':True},seed=7100+len(plan),return_token_ids=True)
+         plan.append((rank,kind,i,len(ids),limit))
+         P(f'{kind}-{rank}-{i}.req').write_text(json.dumps(q,separators=(',',':')))
++assert len(plan)==160
++rows=plan[48:112]
++plan=plan[:48]
++for rep in (0,1):
++    for r,k,i,n,limit in rows:
++        q=json.loads(P(f'base-{r}-{i}.req').read_bytes())
++        assert q['seed']==7148+8*i+r
++        q.update(max_tokens=64,cache_salt=f'layer25-{rep}-{r}-{i}')
++        j=i+rep*100
++        plan.append((r,k,j,n,64))
++        P(f'base-{r}-{j}.req').write_text(json.dumps(q,separators=(',',':')))
+ P('plan.json').write_text(json.dumps(plan))
+ print('PLAN',len(plan))
+diff --git a/supervise.py b/supervise.py
+--- a/supervise.py
++++ b/supervise.py
+@@ -104,7 +104,9 @@
+             raise RuntimeError("Missing pipeline activity or private ring metadata during warmup")
+         say('warm done')
+         Path('measuring').touch()
+-        submit_base(pool,plan,call,alive)
++        for rep in (0,1):
++            drain(send([x for x in plan if x[1]=='base' and x[2]//100==rep]))
++        if len(list(Path('boundary').glob('*.json')))!=128 or not list(Path('traces').glob('*.json')):raise ValueError('Missing forensic records')
+         Path('success').touch()
+         say('complete')
+     finally:
+diff --git a/worker_local.py b/worker_local.py
+--- a/worker_local.py
++++ b/worker_local.py
+@@ -244,7 +244,8 @@
+                 if local is None:
+                     NPUWorker.execute_dummy_batch(self)
+                 else:
+-                    out=NPUWorker.execute_model(self,local)
++                    from pre_trace import observe
++                    with observe(self,local):out=NPUWorker.execute_model(self,local)
+                     if out is None:out=NPUWorker.sample_tokens(self,None)
+                     if hasattr(out,'get_output'):out=out.get_output()
+                     inspect_receipt(out)

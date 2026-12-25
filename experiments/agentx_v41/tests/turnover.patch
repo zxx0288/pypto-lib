@@ -1,0 +1,561 @@
+diff --git a/review.py b/review.py
+new file mode 100644
+--- /dev/null
++++ b/review.py
+@@ -0,0 +1,108 @@
++"""Audit the D worker log only. Client correctness, timing and release gates remain independent."""
++from collections import Counter
++import argparse
++import json
++from pathlib import Path
++
++
++def review(lines, first, stop, probe):
++    hits = Counter()
++    rejects = Counter()
++    supplied = Counter()
++    rejected = Counter()
++    waves = set()
++    seen = set()
++    samples = set()
++    ranks = set()
++    config = {}
++    dec = json.JSONDecoder()
++    for line in lines:
++        for part in line.split("V41_PD ")[1:]:
++            if not part.startswith(('{"event":"wave_timing"', '{"event":"k5_decision"', '{"event":"turnover_config"')):
++                continue
++            d, _ = dec.raw_decode(part)
++            if d["event"] == "turnover_config":
++                rank = d["rank"]
++                if (rank in config or type(rank) is not int or not 0 <= rank < 8
++                        or not all(d[k] for k in ("enabled","prepare","single","private_reset",
++                                                   "early_import","shadow","direct"))
++                        or bool(d["audit_stride"]) != probe
++                        or d["capacity"] != 8 or not d["module"].endswith("/wzc_online/turnover.py")):
++                    raise ValueError("Missing or inconsistent D8 configuration")
++                config[rank] = (d["audit_stride"],d["module"])
++                continue
++            wave, rank = d["wave"], d["rank"]
++            if not first <= wave < stop:
++                continue
++            if type(rank) is not int or not 0 <= rank < 8:
++                raise ValueError("Invalid rank")
++            ranks.add(rank)
++            if d["event"] == "k5_decision":
++                key = (wave,rank,d["slot"])
++                if key in samples or not probe:
++                    raise ValueError("Repeated or unexpected probe")
++                samples.add(key)
++                n, m = d["supplied"], d["matched"]
++                if (not 0 <= m <= n <= 5 or d["rejected_at"] != (m+1 if m<n else None)
++                        or not 0 <= d["emitted"] <= m+1 or d["first"] and n):
++                    raise ValueError("Inconsistent acceptance")
++                if not d["first"]:
++                    supplied[n] += 1
++                    if m<n:
++                        rejected[m+1] += 1
++                continue
++            if (wave,rank) in seen:
++                raise ValueError("Repeated wave")
++            seen.add((wave,rank))
++            kind = d["transition"]
++            reason = d["turnover_fallback"]
++            if reason:
++                rejects[reason] += 1
++            if not kind:
++                if d["early_before_readback"] or d["early_enqueued_before_readback"]:
++                    raise ValueError("Missing transition")
++                continue
++            if kind not in ("exit","join","resume") or reason or not d["deferred"]:
++                raise ValueError("Inconsistent transition")
++            if kind == "join":
++                if (d["first"] != 1 or not d["join_prepared"] or not d["early_import"]
++                        or not d["direct_table"] or d["entry_reason"] != "scheduled_new"):
++                    raise ValueError("Missing all-in-one private import proof")
++            elif d["first"] or (kind == "exit") != bool(d["retired"]):
++                raise ValueError("Inconsistent retirement")
++            hits[kind+"_admitted"] += 1
++            if d["early_enqueued_before_readback"]:
++                if not (d["early_before_readback"] and d["overlap"] and not d["plan_drain_us"]
++                        and not d["poll_drain_us"]):
++                    raise ValueError("Contradictory early launch evidence")
++                hits[kind+"_early"] += 1
++                waves.add(wave)
++    gaps = []
++    if len(config) != 8 or len(set(config.values())) != 1:
++        gaps.append("configuration")
++    if len(ranks) < 8:
++        gaps.append("ranks")
++    if not hits["join_early"]:
++        gaps.append("join")
++    if not (hits["exit_early"] or hits["resume_early"]):
++        gaps.append("exit_or_resume")
++    if probe and not supplied:
++        gaps.append("k5")
++    return dict(configuration=config,ranks=sorted(ranks), logged_rank_waves=len(seen), early_wave_union=len(waves),
++                hits=dict(hits), fallback=dict(rejects), samples=len(samples),
++                available_after_first=dict(supplied), first_rejection=dict(rejected),
++                missing_evidence=gaps, mechanism_observed=not gaps)
++
++
++if __name__ == "__main__":
++    p = argparse.ArgumentParser()
++    p.add_argument("log", type=Path)
++    p.add_argument("--first", type=int, required=True, help="inclusive D-local wave")
++    p.add_argument("--stop", type=int, required=True, help="exclusive D-local wave")
++    p.add_argument("--probe", action="store_true")
++    args = p.parse_args()
++    with args.log.open(encoding="utf8",errors="replace") as f:
++        result = review(f,args.first,args.stop,args.probe)
++    print(json.dumps(result,indent=2))
++    if not result["mechanism_observed"]:
++        raise SystemExit(2)
+diff --git a/test_turnover.py b/test_turnover.py
+new file mode 100644
+--- /dev/null
++++ b/test_turnover.py
+@@ -0,0 +1,443 @@
++"""Dependency-isolated tests. No device, model, sockets or scheduler are opened."""
++from contextlib import nullcontext
++from dataclasses import dataclass
++from pathlib import Path
++from types import SimpleNamespace as NS, ModuleType
++from threading import Lock
++import ast
++import os
++import sys
++import unittest
++
++ROOT = Path(__file__).resolve().parent
++OVERLAY = ROOT / "integration/overlay"
++sys.path.insert(0, str(OVERLAY))
++for key in ("PD_PREPARE_JOIN", "PD_SETTLE_DELIVERY", "PD_WINDOW_TIMES", "PD_SAFE_TURNOVER",
++            "PD_PRIVATE_RESET", "PD_EARLY_IMPORT", "PD_SINGLE_JOIN", "PD_BATCH_JOIN", "PD_SHADOW_TABLES"):
++    os.environ[key] = "1"
++os.environ["PD_FAST_IDS"] = "0"
++os.environ["PD_K5_AUDIT_STRIDE"] = "0"
++
++
++class Event:
++    def __init__(self):
++        self.complete = False
++
++    def query(self):
++        return self.complete
++
++    def synchronize(self):
++        self.complete = True
++
++    def record(self, stream):
++        self.stream = stream
++
++
++def stub(name, **kw):
++    mod = sys.modules[name] = ModuleType(name)
++    vars(mod).update(kw)
++    return mod
++
++
++stream = NS(wait_event=lambda event: None)
++torch = stub("torch", inference_mode=lambda: lambda f: f,
++             npu=NS(current_stream=lambda: stream, Event=Event))
++torch.distributed = stub("torch.distributed")
++stub("vllm.v1.outputs", AsyncModelRunnerOutput=object)
++stub("vllm_ascend.worker.worker", NPUWorker=object)
++stub("dspark_kernel", rank_local_stage=lambda *args, **kw: nullcontext())
++
++from wzc_online import worker, turnover
++from wzc_online.protocol import Ledger, Request, WIDTH
++from wzc_online.worker_routes import NativeRoutes
++from wzc_online.k5_probe import classify
++
++# Use the real receipt parser without importing the native transfer libraries.
++tree = ast.parse((OVERLAY / "wzc_online/buffers.py").read_text(encoding="utf-8"))
++tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PendingImport"]
++exec(compile(tree, "buffers.py", "exec"), globals())
++
++
++class Cached:
++    @classmethod
++    def make_empty(cls):
++        return NS(req_ids=[])
++
++
++@dataclass
++class Batch:
++    scheduled_cached_reqs: object
++    scheduled_new_reqs: list
++    num_scheduled_tokens: dict
++    total_num_scheduled_tokens: int
++    scheduled_spec_decode_tokens: dict
++    finished_req_ids: set
++    private_circle_metadata: dict
++    preempted_req_ids: object = None
++    partial_tail_offloads: object = None
++    num_invalid_spec_tokens: object = None
++    scheduled_encoder_inputs: object = None
++
++
++class Flight:
++    def __init__(self, ticket, trace, reject=False):
++        self.ticket, self.trace, self.reject = ticket, trace, reject
++        self.ended = False
++
++    def done(self):
++        return self.ended
++
++    def result(self):
++        self.trace.append("drain")
++        self.ended = True
++        self.ticket.done.synchronize()
++        self.ticket.read.confirm()
++        if self.reject:
++            raise RuntimeError("prior validation failed")
++
++
++def make(kind, width=1, cap=8):
++    w = worker.OnlineWorker()
++    w._lock = Lock()
++    w.ledger = l = Ledger(4096, cap)
++    survivor = Request("s", 0, 1, [10, 11], (), 80, True, computed=40, allow_lookahead=True)
++    l.epochs[0] = 1
++    l.live["s"] = survivor
++    finished = set()
++    if kind not in ("vacancy", "resume"):
++        l.live["old"] = Request("old", 1, 1, [5], (), 0, True, allow_lookahead=True)
++        l.epochs[1] = 1
++        finished.add("old")
++    cached = Cached()
++    vars(cached).update(req_ids=["s"], new_block_ids=[None], num_computed_tokens=[46],
++                        num_output_tokens=[44], resumed_req_ids=set(), all_token_ids={}, new_token_ids=[])
++    b = Batch(cached, [], {"s": WIDTH}, WIDTH, {"s": [-1]*5}, finished, {})
++    if kind == "resume":
++        w._settle_pending = True
++    if kind not in ("exit","resume"):
++        b.scheduled_new_reqs.append(NS(req_id="fresh", prompt_token_ids=[8, 9, 10],
++            num_computed_tokens=2, block_ids=([31], [32], [], []), mm_features=None,
++            lora_request=None, prompt_embeds=None,
++            sampling_params=NS(max_tokens=90, temperature=1., top_p=1., seed=42, ignore_eos=True)))
++        b.num_scheduled_tokens["fresh"] = width
++        b.total_num_scheduled_tokens += width
++        if width == WIDTH:
++            b.scheduled_spec_decode_tokens["fresh"] = [-1]*5
++        b.private_circle_metadata["fresh"] = dict(allocation_handle=0, confirmed_length=2,
++            blocks_per_allocation=4, bounded_replay_length=0, draft_write_start=2,
++            pd_ready_import=("fresh", 2, 0, (31,), 32, (1,), 0))
++    r = NativeRoutes.__new__(NativeRoutes)
++    vars(r).update(active=(survivor.key,), reads=set(), ordered_read=None, generation=4, epoch=7,
++                   pending={}, protected={q.key: frozenset({12+q.slot}) for q in l.live.values()},
++                   live={q.key: q for q in l.live.values()}, import_pages=frozenset(), failed=False,
++                   private_writer={}, lock=Lock(), shadow=None, back=NS(stage_only=True, pending=False),
++                   upload=NS(pending=False, stream=stream, check_stream=lambda: None))
++    w._issued_keys = (survivor.replay_key,)
++    w._settle_event = Event()
++    w._issued_ticket = NS(done=w._settle_event, read=r.reserve(1,4))
++    trace = []
++    w._flight = Flight(w._issued_ticket, trace)
++    w._pool = NS(submit=lambda *a: NS(args=a))
++    w._wave_id = 51
++    w._gate_counts = {}
++    w._result_status = w._result_group = w.group = w._status = None
++    w._post_vote_enabled = lambda: False
++    w._poll = lambda poll: trace.append("poll")
++    state = NS(routes=r, _upload_failed=False, _binding=w._issued_keys,
++               owners=[q.key for q in l.live.values()] + [None]*(cap-len(l.live)))
++    w.online = NS(request=state, capture=True, stream=stream, rank=0)
++    def start(fence, item, event, *, worker, req, single_flags=False):
++        item.imported = p = PendingImport(req, {}, 0, False)
++        assert r.reserve_private(fence, req.key, p.proof)
++        trace.append("private_flags" if single_flags else "ordinary_flags")
++        p.old_pending = True
++    state.prepare_inputs = lambda worker, req: NS(key=req.key, reset=None, imported=None)
++    state.start_private_reset = start
++    def shadow(*args):
++        r.shadow = NS(generation=4)
++        return r.shadow
++    r.prepare_shadow = shadow
++    def bind_first(rows, prepared, *, ordered):
++        assert ordered == bool(r.ordered_read)
++        assert prepared[rows[-1].key].imported.ready
++        assert not r.private_writer
++        trace.append("publish")
++        r.shadow = None
++        r.live[rows[-1].key] = rows[-1]
++        r.protected[rows[-1].key] = frozenset({31})
++        state.owners[1] = rows[-1].key
++        r.active = tuple(q.key for q in rows)
++        r.generation += 1
++        return rows
++    w._bind_rows = bind_first
++    w.online.bind = lambda rows, wait: rows
++    def issue(rows):
++        trace.append("issue")
++        ticket = NS(read=r.reserve(len(rows),r.generation), done=Event())
++        ticket.collect = lambda: (trace.append("discard"),ticket.read.confirm())
++        return ticket
++    w.online.issue = issue
++    return w, b, l, r, trace
++
++
++class TestTurnover(unittest.TestCase):
++    def setUp(self):
++        turnover.ENABLED = True
++        self.timing = []
++        worker.audit = lambda event, **data: self.timing.append(data) if event == "wave_timing" else None
++
++    def test_wave_and_binding(self):
++        for cap in (5, 8):
++            for kind, width in (("exit", 1), ("join", 1), ("join", 6), ("vacancy", 1), ("vacancy", 6)):
++                with self.subTest(cap=cap, kind=kind, width=width):
++                    w, b, old, r, trace = make(kind,width,cap)
++                    w._wave(b)
++                    self.assertLess(trace.index("issue"), trace.index("drain"))
++                    self.assertEqual("exit" if kind == "exit" else "join", self.timing[-1]["transition"])
++                    self.assertTrue(self.timing[-1]["early_enqueued_before_readback"])
++                    self.assertIsNot(w.ledger,old)
++                    self.assertIs(w.ledger.live["s"],old.live["s"])
++                    self.assertIs(w._flight.args[-1],w.ledger)
++                    self.assertNotIn("old",w.ledger.live)
++                    self.assertEqual(len(r.reads),1)
++                    self.assertIsNone(r.ordered_read)
++                    if kind != "vacancy":
++                        self.assertIn("old",old.live)
++                    if kind != "exit":
++                        self.assertIn("private_flags", trace)
++                        self.assertEqual(w.ledger.live["fresh"].generation, 2 if kind == "join" else 1)
++                        self.assertTrue(w.ledger.live["fresh"].first_queued)
++                    # A prior result can validate its exact placeholders after the ownership swap.
++                    old_req = old.live["s"]
++                    ticket = NS(collect=lambda: [(2,[14,15])])
++                    w._validated_output(ticket,[old_req],{},None,None,51,True,True,old)
++                    self.assertEqual(w.ledger.live["s"].remaining,78)
++
++    def test_after_settle_no_change(self):
++        w,b,l,r,trace = make("resume")
++        w._wave(b)
++        self.assertEqual(self.timing[-1]["entry_reason"],"pending_delivery")
++        self.assertEqual(self.timing[-1]["transition"],"resume")
++        self.assertLess(trace.index("issue"),trace.index("drain"))
++        self.assertIs(w.ledger,l)
++        self.assertIsNone(r.ordered_read)
++        self.assertEqual(len(r.reads),1)
++
++    def test_exit_reason_is_not_lost_on_drain(self):
++        w,b,l,r,trace = make("exit")
++        w._settle_pending = True
++        w._issued_ticket.done.complete = True
++        w._wave(b)
++        self.assertEqual(self.timing[-1]["entry_reason"], "finished")
++        self.assertIsNone(self.timing[-1]["reason"])
++        self.assertEqual(self.timing[-1]["turnover_fallback"], "no_live_read")
++        self.assertLess(trace.index("drain"),trace.index("issue"))
++
++    def test_switch_off(self):
++        turnover.ENABLED = False
++        for kind in ("exit", "join", "vacancy"):
++            w,b,old,r,trace = make(kind)
++            w._wave(b)
++            self.assertLess(trace.index("drain"),trace.index("issue"))
++            self.assertFalse(any(row["transition"] for row in self.timing))
++            self.assertNotIn("private_flags", trace)
++
++    def test_rejected_old_result_quarantines_and_discards_successor(self):
++        for kind in ("exit", "join"):
++            w,b,_,r,trace = make(kind)
++            w._flight.reject = True
++            with self.assertRaisesRegex(RuntimeError, "prior validation"):
++                w._wave(b)
++            self.assertTrue(r.failed)
++            self.assertEqual(trace[-1], "discard")
++            self.assertFalse(r.reads)
++            self.assertIsNone(w.pending)
++
++    def test_guard_fallback(self):
++        mutations = [
++            lambda w,b,l,r,j: setattr(l.live["s"],"remaining",11),
++            lambda w,b,l,r,j: setattr(l.live["old"],"remaining",1),
++            lambda w,b,l,r,j: setattr(l.live["s"],"allow_lookahead",False),
++            lambda w,b,l,r,j: setattr(b,"preempted_req_ids",{"s"}),
++            lambda w,b,l,r,j: setattr(b,"new_block_ids_to_zero",[1]),
++            lambda w,b,l,r,j: setattr(b,"kv_cache_block_copies",[1]),
++            lambda w,b,l,r,j: setattr(b.scheduled_cached_reqs,"resumed_req_ids",{"s"}),
++            lambda w,b,l,r,j: setattr(b,"partial_tail_offloads",[1]),
++            lambda w,b,l,r,j: setattr(w._issued_ticket,"traced",True),
++            lambda w,b,l,r,j: setattr(w._issued_ticket,"read",None),
++            lambda w,b,l,r,j: setattr(w._issued_ticket.done,"complete",True),
++            lambda w,b,l,r,j: l.epochs.__setitem__(0,2),
++            lambda w,b,l,r,j: setattr(l.live["s"],"temperature",1.),
++            lambda w,b,l,r,j: setattr(r.upload,"stream",object()),
++            lambda w,b,l,r,j: setattr(w.online.request,"_upload_failed",True),
++            lambda w,b,l,r,j: setattr(r,"generation",5),
++            lambda w,b,l,r,j: setattr(r,"shadow",None),
++            lambda w,b,l,r,j: r.protected.__setitem__(r.active[0],frozenset({92})),
++            lambda w,b,l,r,j: b.private_circle_metadata["fresh"].pop("pd_ready_import"),
++            lambda w,b,l,r,j: setattr(j.inputs[j.arrivals[0].key],"imported",None),
++            lambda w,b,l,r,j: b.scheduled_spec_decode_tokens.__setitem__("fresh", [1]*5),
++        ]
++        for i, mutate in enumerate(mutations):
++            with self.subTest(i=i):
++                w,b,l,r,_ = make("join",6)
++                j = w._prepare_join(b)
++                mutate(w,b,l,r,j)
++                kind,why = turnover.admit(w,b,j)
++                self.assertIsNone(kind)
++                self.assertTrue(why)
++                self.assertIs(w.ledger,l)
++                self.assertIsNone(r.ordered_read)
++                self.assertEqual(len(r.reads),1)
++
++    def test_old_pages_and_mirror_retained(self):
++        w,b,l,r,_ = make("join")
++        j=w._prepare_join(b)
++        self.assertEqual(turnover.admit(w,b,j),("join",None))
++        self.assertIs(r.ordered_read, w._issued_ticket.read)
++        b.new_block_ids_to_zero=[12]
++        with self.assertRaises(RuntimeError):
++            r.check_writes(b)
++        with self.assertRaises(RuntimeError):
++            r.retire(r.active[0])
++        w._issued_ticket.read.confirm()
++        self.assertIsNone(r.ordered_read)
++        r.shadow=None
++        r.upload.pending = True
++        turnover.protect_upload(w,stream)
++        fence=w._upload_fence
++        self.assertFalse(fence.complete)
++        with self.assertRaises(RuntimeError):
++            turnover.protect_upload(w,stream)
++        turnover.reuse_upload(w)
++        self.assertTrue(fence.complete)
++        self.assertIsNone(w._upload_fence)
++
++    def test_producer_private_copy_and_group_fallback(self):
++        import time
++        source = ast.parse((OVERLAY/"wzc_online/buffers.py").read_text(encoding="utf8"))
++        batch = next(node for node in source.body if isinstance(node,ast.ClassDef) and node.name=="BatchState")
++        method = next(node for node in batch.body if getattr(node,"name","")=="_start_import")
++        from unittest.mock import patch
++        from contextlib import contextmanager
++        for single in (False,True):
++            for empty in (False,True):
++                w,b,l,r,trace=make("join")
++                retiring, clone = l.fork_join(b,r.active)
++                owner, = retiring
++                fence = r.preview_retirement(owner,r.active,retiring)
++                clone.plan(b)
++                req = clone.live["fresh"]
++                item = NS(key=req.key, length=req.computed, used=False)
++                state = w.online.request
++                w.online.allow_requantize=False
++                state.verify=lambda: None
++                state._private_spans=()
++                state._reset_stream=object()
++                state.values=state.plan=state.layers={}
++                state.context=4096
++                state.reuse_packed=False
++                @contextmanager
++                def producer(s):
++                    self.assertIs(s,state._reset_stream)
++                    trace.append("producer")
++                    yield
++                    trace.append("end")
++                def copy_to(where,non_blocking):
++                    self.assertEqual(trace[-1],"producer")
++                    self.assertTrue(non_blocking)
++                    self.assertEqual(where,"cpu")
++                    trace.append("copy")
++                    return "host"
++                flags=None if empty else NS(to=copy_to)
++                ctx=dict(PendingImport=PendingImport, torch=torch, FIELD="hint", time=time,
++                         producers=lambda *a:{},transfer=lambda *a,**kw:(flags,"finish"))
++                exec(compile(ast.Module(body=[method],type_ignores=[]),"buffers.py","exec"),ctx)
++                with patch.object(torch.npu,"stream",producer,create=True):
++                    ctx["_start_import"](state,w,req,fence,item,w._settle_event,None,single_flags=single)
++                pending=item.imported
++                self.assertIs(pending.done.stream,state._reset_stream)
++                self.assertEqual("copy" in trace,single and not empty)
++                self.assertEqual(pending.result,("host" if single and not empty else flags,"finish"))
++                with self.assertRaises(RuntimeError):
++                    pending.consume(req,{},None,False)
++                pending.wait()
++                self.assertEqual(pending.consume(req,{},None,False),pending.result)
++                with self.assertRaises(RuntimeError):
++                    pending.consume(req,{},None,False)
++
++    def test_peer_may_finish_during_planning(self):
++        w,b,old,r,trace = make("join")
++        j=w._prepare_join(b)
++        w._issued_ticket.read.confirm()
++        w._issued_ticket.read=None
++        result,reason=turnover.admit(w,b,j)
++        self.assertIsNone(result)
++        self.assertEqual(reason,"reader_changed")
++        self.assertIs(w.ledger,old)
++        self.assertIsNone(r.ordered_read)
++
++    def test_slot_leases_during_publish(self):
++        w,b,l,r,_=make("join")
++        j=w._prepare_join(b)
++        old=w._issued_ticket.read
++        self.assertEqual(turnover.admit(w,b,j),("join",None))
++        p=j.inputs[j.arrivals[0].key].imported
++        p.wait()
++        _,rows=w._plan(b,join=j,transition="join")
++        self.assertTrue(w.online.request.owners[1] is None)
++        self.assertEqual(r.ordered_read,old)
++        with self.assertRaises(RuntimeError):
++            r.retire(r.active[0])
++        w._bind_rows(rows,j.inputs,ordered=True)
++        new=w.online.issue(rows)
++        self.assertEqual(len(r.reads),1)
++        self.assertIs(r.ordered_read,old)
++        old.confirm()
++        self.assertIsNone(r.ordered_read)
++        self.assertEqual(r.reads,{new.read})
++        with self.assertRaises(RuntimeError):
++            old.confirm()
++        new.read.confirm()
++        self.assertFalse(r.reads)
++
++    def test_review_counts_only_full_enqueue_and_unique_waves(self):
++        import json
++        from review import review
++        records=[]
++        for i in range(8):
++            w,b,*_ = make("join" if i%2 else "exit")
++            w.online.rank=i
++            w._wave(b)
++            records.append(dict(event="wave_timing",**self.timing[-1]))
++        records[:0]=[dict(event="turnover_config",rank=i,enabled=True,prepare=True,single=True,
++                        private_reset=True,early_import=True,shadow=True,direct=True,audit_stride=0,
++                        capacity=8,module="/test/wzc_online/turnover.py") for i in range(8)]
++        records[9]["early_enqueued_before_readback"]=False
++        def report():
++            return review(["V41_PD "+json.dumps(rec,separators=(",",":")) for rec in records],51,53,False)
++        result=report()
++        self.assertTrue(result["mechanism_observed"])
++        self.assertEqual(result["hits"]["join_early"],3)
++        self.assertEqual(result["early_wave_union"],1)
++        records[-1]["direct_table"]=False
++        with self.assertRaises(ValueError):
++            report()
++
++    def test_decisions(self):
++        from itertools import product
++        for width in range(1,7):
++            for bits in product((-1,1),repeat=width-1):
++                n = bits.index(-1) if -1 in bits else len(bits)
++                result=classify(width,1,bits,n+1,False)
++                self.assertEqual(result["rejected_at"],n+1 if n<len(bits) else None)
++                self.assertEqual(result["supplied"],width-1)
++                with self.assertRaises(RuntimeError):
++                    classify(width,1,bits,n+2,False)
++        self.assertTrue(classify(1,0,[],1,True)["first"])
++        for args in [(2,1,[1],2,True),(6,1,[1],2,False),(2,0,[0],1,False),(2,0,[2],1,False),(7,0,[],1,False)]:
++            with self.assertRaises(RuntimeError):
++                classify(*args)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)

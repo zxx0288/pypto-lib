@@ -1,0 +1,353 @@
+diff --git a/ep62.py b/ep62.py
+new file mode 100644
+--- /dev/null
++++ b/ep62.py
+@@ -0,0 +1,55 @@
++"""Summarize EP-fused core spans without treating AIV time as transport time."""
++import sys,csv,json
++from collections import defaultdict,Counter
++from pathlib import Path
++from bisect import bisect_right
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"prof61"))
++from read61 import union,decode,report,single
++
++def segments(rank,data,deps):
++    tasks,_=decode(rank,data,deps)
++    types=data["metadata"]["core_types"]
++    us=1e6/data["metadata"]["clock_freq_hz"]
++    ranges=[tuple(r) for r in data.get("calendar_task_id_ranges",[])]
++    ids={t["task"]:t["ids"] for t in tasks}
++    fused=defaultdict(lambda:defaultdict(list))
++    allops=[]
++    for core,phys,reg,start,end,*_ in data["aicore_tasks"]:
++        ix=bisect_right(ranges,(phys,float("inf")))-1
++        task=(ranges[ix][2]+phys-ranges[ix][0] if ix>=0 and phys<ranges[ix][1] else phys)%(1<<64)
++        allops.append((start,end))
++        if ids[task] in ("41/42","70/71"):
++            fused[task][types[core].lower()].append((start,end))
++    layer=[]
++    for task,lanes in fused.items():
++        c,v=lanes["aic"],lanes["aiv"]
++        if not c or not v: raise ValueError("incomplete fused execution")
++        total=union(c+v)
++        a,b=union(c),union(v)
++        layer.append(dict(rank=rank,task=task,stage="draft" if ids[task]=="41/42" else "target",
++            start_us=(min(c+v)[0]-min(allops)[0])*us,fused_active_us=total*us,
++            aic_only_us=(total-b)*us,aiv_only_us=(total-a)*us,both_us=(a+b-total)*us,
++            vector_tail_us=union([(max(x,max(y for _,y in c)),z) for x,z in v if z>max(y for _,y in c)])*us))
++    rows=[i for k in fused.values() for s in k.values() for i in s]
++    span=max(b for a,b in allops)-min(a for a,b in allops)
++    return sorted(layer,key=lambda r:r["start_us"]),dict(rank=rank,trace_span_us=span*us,core_activity_us=union(allops)*us,
++        no_core_activity_us=(span-union(allops))*us,fused_ep_activity_us=union(rows)*us)
++
++def main(root):
++    report(root/'swim61',root)
++    layers,ranks=[],[]
++    for r in range(8):
++        folder=root/'swim61'/f'rank{r}'
++        wave=json.loads((folder/'wave.json').read_bytes())
++        base=folder/wave["prefix"]
++        records,row=segments(r,single(base,'chip_swimlane_records.json'),single(base,'deps.json'))
++        layers+=records
++        ranks.append(row)
++    for target,rows in [('ep-fused',layers),('rank-spans',ranks)]:
++        with (root/(target+'.csv')).open('w',newline='') as out:
++            w=csv.DictWriter(out,fieldnames=list(rows[0]))
++            w.writeheader()
++            w.writerows(rows)
++    print('EP-fused temporal overlap, not isolated link latency',len(layers),len(ranks))
++
++if __name__=="__main__":main(Path(sys.argv[1]))
+diff --git a/host_embed.py b/host_embed.py
+new file mode 100644
+--- /dev/null
++++ b/host_embed.py
+@@ -0,0 +1,99 @@
++"""Single-host D72H runner initialization. No model or sampling methods are replaced."""
++from contextlib import contextmanager
++from pathlib import Path
++from threading import get_ident
++import hashlib
++import sys
++import time
++import os
++import json
++import re
++
++ROOTS = {
++    "vllm.v1.worker.gpu_model_runner": "993f2c926012241bcb8cc7f568c8e82968e4d81ca125641c831ecf501aac02ac",
++    "vllm.v1.utils": "550156cc5256696d5615769c63c9912c6edbdb02e167dc961a7802f2c8da0036",
++    "vllm_ascend.worker.model_runner_v1": "813caf4e08e8b1e512cfd57fa3b1ed44638941f37d8261750eae2209e231e35e",
++    "vllm_ascend.worker.worker": "8e8c76df9eda05a21c76515ddf3bc45f278412ab794116975408ae55012010d4",
++}
++
++def snapshot(stage, rank):
++    stats = dict(stage=stage, rank=rank, pid=os.getpid(), wall_ns=time.time_ns())
++    try:
++        for path in [Path('/proc/meminfo'), Path('/proc/self/status'), *sorted(Path('/sys/devices/system/node').glob('node[0-9]*/meminfo'))]:
++            tag = path.parent.name
++            for k,v in re.findall(r'(MemAvailable|MemFree|Shmem|Unevictable|VmRSS|VmPin|VmLck|Mems_allowed_list|Cpus_allowed_list):\s*([0-9,-]+)',path.read_text()):
++                stats[tag+'_'+k]=v
++        stats['normal_free_blocks']=[s.split('Normal')[-1].split() for s in Path('/proc/buddyinfo').read_text().splitlines() if 'Normal' in s]
++        for line in Path('/proc/self/cgroup').read_text().splitlines():
++            _,ctrl,base=line.split(':',2)
++            if ctrl=='memory':
++                for k in ('usage_in_bytes','limit_in_bytes','failcnt'):
++                    f=Path('/sys/fs/cgroup/memory')/base.lstrip('/')/('memory.'+k)
++                    if f.is_file():stats['cg_'+k]=int(f.read_text())
++    except (OSError,ValueError) as exc:
++        stats['partial']=type(exc).__name__
++    print('D72H_MEM '+json.dumps(stats,separators=(',',':')),flush=True)
++
++@contextmanager
++def embedded_host(runner, factory, dtype, rank, audit):
++    """Only intercept the exact GPUModelRunner constructor line on this thread."""
++    if '_make_buffer' in vars(runner):
++        raise RuntimeError('Runner has a separate allocation contract')
++    make=runner._make_buffer
++    tid=get_ident()
++    selected=[]
++    def dispatch(self,*size,dtype,numpy=True):
++        caller=sys._getframe(1)
++        site=(caller.f_code.co_name,caller.f_lineno,Path(caller.f_code.co_filename).name)
++        del caller
++        if get_ident()!=tid or site!=('__init__',798,'gpu_model_runner.py'):
++            return make(self,*size,dtype=dtype,numpy=numpy)
++        if (selected or tuple(size)!=(2048,5120) or self.max_num_tokens!=size[0]
++                or self.inputs_embeds_size!=size[1] or self.dtype!=dtype or dtype!=expected
++                or numpy is not False or self.enable_prompt_embeds or hasattr(self,'inputs_embeds')):
++            raise RuntimeError('Unexpected embedding host allocation')
++        snapshot('embed_before',rank)
++        buf=factory(*size,dtype=dtype,device=self.device,with_numpy=False,pin_memory=False)
++        if (buf.cpu.device.type!='cpu' or buf.cpu.dtype!=dtype or tuple(buf.cpu.shape)!=tuple(size)
++                or buf.gpu.dtype!=dtype or tuple(buf.gpu.shape)!=tuple(size) or buf.gpu.device.type!=self.device.type
++                or (self.device.index is not None and buf.gpu.device.index!=self.device.index)):
++            raise RuntimeError('Embedding buffer mismatch')
++        selected.append(buf)
++        audit('d72h_embed',rank=rank,host_bytes=buf.cpu.nbytes,pin_memory=False,device=str(buf.gpu.device))
++        return buf
++    expected=dtype
++    runner._make_buffer=dispatch
++    try:
++        yield selected
++        if len(selected)!=1:
++            raise RuntimeError('Embedding buffer not seen')
++    finally:
++        if runner._make_buffer is dispatch:
++            del runner._make_buffer
++        if runner._make_buffer is not make:
++            raise RuntimeError('Runner allocation hook changed')
++
++def initialize(worker,original,rank,audit):
++    import torch
++    from vllm.v1.utils import CpuGpuBuffer
++    from vllm_ascend.worker.worker import NPUModelRunner
++    if (os.environ.get('PD_HOST_EMBED')!='1' or worker.vllm_config.model_config.enable_prompt_embeds
++            or type(worker).__name__!='GraphLocal'):
++        raise RuntimeError('D72H only supports this standalone token-ID workload')
++    for key,want in ROOTS.items():
++        mod=sys.modules[key]
++        if hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()!=want:
++            raise RuntimeError('Unexpected implementation '+key)
++    if NPUModelRunner is not sys.modules['vllm_ascend.worker.model_runner_v1'].NPUModelRunner:
++        raise RuntimeError('Changed NPU runner')
++    snapshot('init',rank)
++    try:
++        with embedded_host(NPUModelRunner,CpuGpuBuffer,torch.bfloat16,rank,audit) as chosen:
++            result=original()
++        if worker.model_runner.inputs_embeds is not chosen[0]:
++            raise RuntimeError('Wrong embedding owner')
++    except BaseException:
++        snapshot('init_error',rank)
++        raise
++    snapshot('init_ok',rank)
++    return result
+diff --git a/prof61.py b/prof61.py
+new file mode 100644
+--- /dev/null
++++ b/prof61.py
+@@ -0,0 +1,100 @@
++"""One-wave DFX for an isolated Stage61 eager job. No queued launch here."""
++import os
++from pathlib import Path
++import json
++from contextlib import contextmanager
++from dataclasses import replace
++
++class OneWave:
++    def __init__(self, rank, directory):
++        self.rank = rank
++        self.path = Path(directory) / f"rank{rank}"
++        self.full = self.count = 0
++        self.armed = self.done = False
++        self.wave = None
++
++    def decide(self, votes):
++        if len(votes)!=8 or len({v[0] for v in votes}) != 1:
++            raise RuntimeError("Inconsistent eight-rank wave")
++        if self.wave is not None and self.wave+1!=votes[0][0]:
++            self.full=0
++        self.wave = votes[0][0]
++        if all(n==5 and not first and not prefill for _,n,first,prefill in votes):
++            self.full += 1
++        else:
++            self.full = 0
++        self.armed = (self.full==3 and not self.done)
++
++    def agree(self, group, wave, n, first, prefill):
++        if self.done:
++            return
++        import torch
++        import torch.distributed as dist
++        # All ranks enter only on the existing globally agreed vote.decode.
++        if not (self.path.parent.parent/"measuring").is_file():
++            # Keep participating while warm, even across slightly staggered transitions.
++            prefill = True
++        with torch.inference_mode(False):
++            row = torch.tensor([int(wave), n, first, int(prefill)], device="cpu",dtype=torch.int64)
++            result = [torch.empty_like(row) for _ in range(8)]
++            dist.all_gather(result,row,group=group)
++        self.decide([v.tolist() for v in result])
++
++    @contextmanager
++    def initialize(self):
++        import v41_rank
++        old = v41_rank.pypto_torch.init
++        def init(**kw):
++            if os.environ["DSPARK_V41_MODE"] != "eager" or kw["runtime"]!="host_build_graph" or kw["platform"]!="a5":
++                raise RuntimeError("Diagnostic requires A5 HBG eager")
++            self.path.mkdir(mode=0o700,parents=True,exist_ok=False)
++            return old(**kw,enable_chip_swimlane=1,enable_dep_gen=True,output_dir=self.path)
++        v41_rank.pypto_torch.init = init
++        try:
++            from .init62 import scoped
++            with scoped(self.rank):
++                yield
++        finally:
++            v41_rank.pypto_torch.init = old
++
++    def call_config(self, cfg, fn, factory, output_prefix):
++        if not cfg.enable_dep_gen or cfg.enable_chip_swimlane!=1 or cfg.output_dir!=self.path:
++            raise RuntimeError("Unexpected diagnostic configuration")
++        self.count += 1
++        if self.armed:
++            self.prefix = str(Path(output_prefix).relative_to(self.path))
++            return fn(cfg,factory,output_prefix=output_prefix)
++        clean = replace(cfg, enable_chip_swimlane=0,enable_dep_gen=False,output_dir=None)
++        return fn(clean,factory,output_prefix=None)
++
++    def submit(self, rank):
++        from pypto.runtime.kernel import session
++        if rank.capture or self.wave is None:
++            raise RuntimeError("Missing eager full-group vote")
++        # launch.invoke imports make_call_config inside the method. Only replace
++        # per-call diagnostics under this isolated, serial, per-rank submission.
++        original = session.make_call_config
++        self.count = 0
++        def build(config,factory,*,output_prefix=None):
++            return self.call_config(config, original, factory, output_prefix)
++        session.make_call_config = build
++        try:
++            rank.kernel.submit(rank.request.values)
++        finally:
++            session.make_call_config = original
++        if self.count != 1:
++            raise RuntimeError("Incorrect number of submissions")
++        if self.armed:
++            rank.runtime.drain()
++            self.done = True
++            self.armed = False
++            with (self.path/"wave.json").open("x") as f:
++                json.dump(dict(rank=self.rank,wave=self.wave,full=self.full,rows=5,first=0,
++                               prefill=False,backend="eager",prefix=self.prefix,
++                               graph=os.environ["DSPARK_V41_SHA256"]),f)
++            print("DFX61_WAVE",self.rank,self.wave,self.prefix,flush=True)
++
++    def closed(self):
++        if self.done:
++            with (self.path/"closed").open("x") as f:
++                f.write("runtime closed\n")
+diff --git a/worker_local.py b/worker_local.py
+new file mode 100644
+--- /dev/null
++++ b/worker_local.py
+@@ -0,0 +1,79 @@
++import os
++from wzc_online.worker import OnlineWorker, PrefillWorker, audit
++class LocalCheck:
++    # Neither local worker consumes external KV. Validate the standalone setup.
++    decode=False
++    def initialize_from_config(self,kv_cache_config):
++        value=super().initialize_from_config(kv_cache_config)
++        runner=self.model_runner
++        fn=runner._may_reorder_batch
++        if fn.__module__!='vllm.v1.worker.gpu_model_runner':
++            raise RuntimeError(('unverified reorder hook',fn.__module__))
++        width=1+self.vllm_config.speculative_config.num_speculative_tokens
++        audit('local_order',rank=self.vllm_config.parallel_config.data_parallel_rank,
++              previous=runner.reorder_batch_threshold,width=width,hook=fn.__module__)
++        runner.reorder_batch_threshold=width
++        if os.environ["SOLO_CASE"]=="K":
++            original=runner._determine_batch_execution_and_padding
++            def dispatch(*args,**kw):
++                res=original(*args,**kw)
++                if getattr(self,'_trace_pad',False):
++                    audit('pad_graph',rank=self.online.rank,wave=self._wave_id+1,
++                          mode=str(res[0]),n=kw.get('num_reqs'),size=kw.get('num_tokens'),
++                          forced=bool(kw.get('force_eager')),padded=int(res[1].num_tokens))
++                return res
++            runner._determine_batch_execution_and_padding=dispatch
++        return value
++    def init_device(self):
++        v=self.vllm_config
++        s=v.scheduler_config
++        assert v.kv_transfer_config is None and s.max_num_seqs==5 and s.async_scheduling
++        assert v.cache_config.enable_prefix_caching and s.max_num_batched_tokens==2048
++        assert s.get_scheduler_cls().__name__=='LocalScheduler'
++        import hashlib
++        from pathlib import Path
++        from wzc_online import transfer_four, four_inputs
++        validator = Path(four_inputs.__file__).resolve()
++        digest = hashlib.sha256(validator.read_bytes()).hexdigest()
++        model = v.model_config.model
++        if (transfer_four.sources_for_read is not four_inputs.sources_for_read
++                or validator != Path(os.environ["job"])/"overlay/wzc_online/four_inputs.py"
++                or digest != "50978763babd60218c8d2be7aff85ad9116aa7d2553a578e7b3054e7b0bdc693"
++                or model != os.environ["MODEL_PATH"]):
++            raise RuntimeError("incorrect validator or weights")
++        audit("validator_path", rank=v.parallel_config.data_parallel_rank, source=str(validator),
++              digest=digest, model=model, mode=os.environ["MIX_MODE"])
++        from wzc_online import buffers, rank as rank_module, protocol, worker_routes
++        for module in (buffers,rank_module,protocol,transfer_four,worker_routes):
++            if Path(module.__file__).resolve().parent != validator.parent:
++                raise RuntimeError(module.__file__)
++        if (buffers.transfer is not transfer_four.transfer or protocol._check_prompt is None
++            or os.environ["DSPARK_V41_SHA256"]!="4a1cab785f531a06cb201767a1fb1c98c9f66f80334fa1d3e6a98568b935642c"):
++            raise RuntimeError("D33 graph or active transfer mismatch")
++        draft=int(os.environ['PYPTO_V41_DRAFT_GUMBEL'])
++        assert draft in (0,1)
++        audit("draft_mode",mode=draft,rank=v.parallel_config.data_parallel_rank,graph=os.environ["DSPARK_V41_SHA256"])
++        audit("d33_image",rank=v.parallel_config.data_parallel_rank,graph=os.environ["DSPARK_V41_SHA256"],
++              transfer=hashlib.sha256(Path(transfer_four.__file__).read_bytes()).hexdigest(), flags={k:v for k,v in os.environ.items() if k.startswith('PD_') and v in ('0','1')})
++        audit("D_local",mode=os.environ["SOLO_CASE"],source=__file__,worker=type(self).__name__,rank=v.parallel_config.data_parallel_rank,local_budget=s.max_num_batched_tokens)
++        from host_embed import initialize
++        return initialize(self, super().init_device, v.parallel_config.data_parallel_rank, audit)
++class NativeLocal(LocalCheck,PrefillWorker): pass
++class GraphLocal(LocalCheck,OnlineWorker):
++    def _native(self,batch):
++        if os.environ['SOLO_CASE']!='K':return super()._native(batch)
++        pad=set()
++        for rid,n in batch.num_scheduled_tokens.items():
++            row=self.ledger.live[rid]
++            if row.computed==len(row.prompt)-1 and n>1:
++                prev=self.model_runner.input_batch.prev_req_id_to_index or {}
++                if rid in prev or batch.scheduled_spec_decode_tokens.get(rid)!=[-1]*5:
++                    raise RuntimeError('invalid draft ownership on new row')
++                pad.add(rid)
++        self._trace_pad=bool(pad)
++        try:
++            out=super()._native(batch)
++        finally:self._trace_pad=False
++        if pad and any(len(out.sampled_token_ids[out.req_ids.index(rid)])!=1 for rid in pad):
++            raise RuntimeError('tail must emit exactly one token')
++        return out

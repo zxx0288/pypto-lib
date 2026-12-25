@@ -1,0 +1,199 @@
+diff --git a/operator_cpu.py b/operator_cpu.py
+new file mode 100644
+--- /dev/null
++++ b/operator_cpu.py
+@@ -0,0 +1,31 @@
++"""Use the two local input files. Temporary CPU workspace only."""
++from pathlib import Path
++import tempfile,subprocess,os,shutil,sys,hashlib,base64,json
++orig=Path.cwd()
++assert orig.name==os.environ["AGENTX_FIXTURE_NAME"] and not os.getenv('TASK_DEVICE')
++files=json.load(sys.stdin)
++assert set(files)=={'variant.py','compile_cpu.py'}
++pins={l[66:]:l[:64] for l in (orig/'frozen.sha256').read_text().splitlines()}
++with tempfile.TemporaryDirectory(prefix='d16-hostcheck-',dir=orig.parent) as work:
++    w=Path(work)
++    for k,v in files.items():(w/k).write_bytes(base64.b64decode(v))
++    for fn in ['selected.sh','arm','variant']:shutil.copyfile(orig/fn,w/fn)
++    setup=(orig/'job.sh').read_text().split('if [[ "$1" == prep ]];then')[0]
++    for fn in ['selected.sh','arm','variant']:shutil.copyfile(orig/fn,w/fn)
++    setup=setup.replace('cd "$(dirname "$0")"','true')
++    assert 'allocated' not in setup and 'task-submit' not in setup
++    subprocess.run(['bash','-c',setup+"""
++test -z "$TASK_DEVICE"
++export ASCEND_RT_VISIBLE_DEVICES=-1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
++export TMPDIR="$PWD/tmp"
++mkdir -p "$TMPDIR"
++source "$R/env027.sh"
++export PYTHONPATH="$U/reverse/plugin:$PYTHONPATH"
++source "$B/dsl.sh"
++source "$D/runtime_native.sh"
++source "$B/opp.sh"
++export PYTHONPATH="$job/overlay:$job:$PYTHONPATH" V1_CPU_ROOT="$R/vllm-workspace/vllm/vllm" EXPECT="$job/overlay"
++export ASCEND_RT_VISIBLE_DEVICES=-1 TORCH_DEVICE_BACKEND_AUTOLOAD=0
++nice -n 15 python -B compile_cpu.py
++"""],cwd=w,check=True)
++print('CPU_WORKSPACE_CLEAN',not w.exists())
+diff --git a/test_shutdown.py b/test_shutdown.py
+new file mode 100644
+--- /dev/null
++++ b/test_shutdown.py
+@@ -0,0 +1,92 @@
++import ast, asyncio, os, sys, time, tempfile, unittest, json
++from types import SimpleNamespace as NS
++from pathlib import Path
++from unittest.mock import Mock,patch
++sys.path.insert(0,'candidate/source')
++import d16_drain as d
++from threading import Event
++src=Path('src/v1/engine/async_llm.py').read_bytes()
++launcher=Path('src/entrypoints/launcher.py').read_bytes()
++def extract(src,names):
++    return ast.Module(body=[n for n in ast.walk(ast.parse(src)) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in names],type_ignores=[])
++code=extract(src,{'shutdown','_run_output_handler'})
++assert len(code.body)==2
++class EngineDeadError(Exception): pass
++class Shutdown(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        folder=tempfile.TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.root=Path(folder.name)
++        env=patch.dict(os.environ,job=folder.name);env.start();self.addCleanup(env.stop)
++        self.ids=[os.getpid()+n for n in range(8)]
++        (self.root/'engine.pid').write_text('123')
++        for r in range(8):(self.root/f'group-5-{r}.idle').touch()
++        for name in ['getpgrp','getsid']:
++            m=patch.object(os,name,create=True,return_value=123);m.start();self.addCleanup(m.stop)
++    async def setup_client(self):
++        loop=asyncio.get_running_loop()
++        q=asyncio.Queue();notice=Event();errors=[]
++        async def get_output_async():
++            raise await q.get()
++        def shutdown(timeout):
++            self.assertEqual(timeout,0)
++            loop.call_soon_threadsafe(q.put_nowait,EngineDeadError())
++            if not obj.output_handler.done():notice.wait(1)
++        def fail(e):errors.append(e);notice.set()
++        obj=NS(output_processor=NS(has_unfinished_requests=lambda:False,propagate_error=fail),
++               engine_core=NS(get_output_async=get_output_async,shutdown=shutdown,resources=NS(engine_dead=False)),
++               log_stats=False,logger_manager=None,renderer=None,output_handler=None,errored=False)
++        ns=dict(asyncio=asyncio,logger=Mock(),envs=NS(VLLM_V1_OUTPUT_PROC_CHUNK_SIZE=128),
++                shutdown_prometheus=Mock(),cancel_task_threadsafe=lambda t:loop.call_soon_threadsafe(t.cancel))
++        exec(compile(code,'async_llm.py','exec'),ns)
++        ns['_run_output_handler'](obj)
++        obj.shutdown=lambda:ns['shutdown'](obj,timeout=0)
++        wd=asyncio.create_task(asyncio.sleep(60))
++        await asyncio.sleep(0)
++        return obj,wd,errors,q
++    async def test_old_and_new(self):
++        for patched in (False,True):
++            client,wd,errors,q=await self.setup_client()
++            if patched:
++                d.authorize(self.root,123,self.ids)
++                for i in self.ids[1:]:d.mark(self.root,i,'idle')
++                receipt=await d.quiesce(client,wd)
++                self.assertTrue(client.output_handler.cancelled())
++            await asyncio.get_running_loop().run_in_executor(None,client.shutdown)
++            await asyncio.wait([client.output_handler],timeout=1)
++            self.assertEqual(len(errors),int(not patched))
++            if not patched:self.assertIsInstance(errors[0],EngineDeadError)
++            else:
++                d.mark(*receipt,'closed')
++                (self.root/'engine.log').write_bytes(b'')
++                with self.assertRaises(RuntimeError):d.check_closed(self.root,self.ids)
++                for i in self.ids[1:]:d.mark(self.root,i,'closed')
++                d.check_closed(self.root,self.ids)
++                (self.root/'engine.log').write_bytes(b'EngineDeadError')
++                with self.assertRaises(RuntimeError):d.check_closed(self.root,self.ids)
++            wd.cancel()
++    async def test_keep_real_failure(self):
++        client,wd,errors,q=await self.setup_client()
++        self.assertIsNone(await d.quiesce(client,wd))
++        d.authorize(self.root,123,self.ids)
++        client.output_processor.has_unfinished_requests=lambda:True
++        with self.assertRaises(RuntimeError):await d.quiesce(client,wd)
++        self.assertFalse(client.output_handler.done())
++        q.put_nowait(EngineDeadError())
++        await client.output_handler
++        self.assertIsInstance(errors[0],EngineDeadError)
++        client.output_processor.has_unfinished_requests=lambda:False
++        with self.assertRaises(RuntimeError):await d.quiesce(client,wd)
++        wd.cancel()
++    async def test_missing_peer(self):
++        client,wd,_,_=await self.setup_client()
++        d.authorize(self.root,123,self.ids)
++        with self.assertRaises(TimeoutError):await d.quiesce(client,wd)
++        self.assertFalse(list(self.root.glob('*.closed')))
++    def test_launcher(self):
++        fixed=d.render(launcher,src)
++        compile(fixed,'launcher.py','exec')
++        self.assertLess(fixed.index('await quiesce'),fixed.index('partial(engine_client.shutdown'))
++        with self.assertRaises(RuntimeError):d.render(launcher+b' ',src)
++        with self.assertRaises(RuntimeError):d.render(launcher,src+b' ')
++if __name__=='__main__':unittest.main(verbosity=2)
+diff --git a/test_state.py b/test_state.py
+new file mode 100644
+--- /dev/null
++++ b/test_state.py
+@@ -0,0 +1,61 @@
++from types import SimpleNamespace as NS
++from threading import Lock
++from pathlib import Path
++import os, torch, ast
++from d16_state import *
++assert os.environ["ASCEND_RT_VISIBLE_DEVICES"]=="-1"
++torch.set_num_threads(1)
++state=NS(rank=0,routes=NS(lock=Lock(),reads=set()),owners=[None]*16,values={})
++templates={}
++for i,name in enumerate(POOLS):
++    shape=(325,1024) if i>=2 else (325,)
++    templates[name]=torch.full((1,*shape),-1.,dtype=(torch.int32 if i%2==0 else torch.float32))
++    state.values[name]=torch.full(shape,33.,dtype=templates[name].dtype)
++state.resources=NS(state=templates)
++def make(r):
++    key=('cmpl-'+str(r),r,3)
++    return NS(slot=r,bound=True,generation=3,key=key,replay_key=(key,(1.,1.,7148+r)))
++rows=[make(i) for i in range(16)]
++for r in rows:
++    r.bound=False
++    refresh(state,rows)
++    for name,val in state.values.items():
++        assert (val[:5]==33).all() and (val[5:(r.slot+2)*5]==-1).all() and (val[(r.slot+2)*5:]==33).all()
++    r.bound=True
++rows[0].bound=False
++for kind in ('reads','owner','duplicate'):
++    if kind=='reads':state.routes.reads.add(1)
++    if kind=='owner':state.owners[0]=rows[0].key
++    try:refresh(state,rows+[rows[0]] if kind=='duplicate' else rows)
++    except RuntimeError:pass
++    else:raise AssertionError(kind)
++    state.routes.reads.clear();state.owners[0]=None
++rows[0].bound=True
++def original(rows,wait=True):
++    state._binding=tuple(r.replay_key for r in rows)
++    state.routes.active=tuple(r.key for r in rows)
++    state._tables=dict(slot_ids=torch.tensor([r.slot for r in rows]),generations=torch.tensor([3]*len(rows)),sampling_seeds=torch.tensor([7148+r.slot for r in rows]),sampling_top_ps=torch.ones(len(rows)),sampling_temperatures=torch.ones(len(rows)))
++    state.values.update({k:v.clone() for k,v in state._tables.items()})
++    return len(rows)
++state.values["sample_logits_buf"]=torch.arange(96*256,dtype=torch.float32).reshape(96,256)
++worker=NS(online=NS(request=state,bind=original,_launch=lambda n,s,g:n),_wave_id=1)
++audits=[]
++install(worker,lambda name,**kw:audits.append(kw))
++for batch in [rows,rows[1:15],rows[2:15],rows[2:15],rows[2:15],rows[3:]+[rows[0]],[]]:
++    n=worker.online.bind(batch)
++    assert worker.online._launch(n,0,0)==n
++assert len(audits)==16+14+13*2+14
++original(rows)
++for k in list(state._tables):
++    state.values[k][0]+=1
++    try:verify_bind(state,rows)
++    except RuntimeError:pass
++    else:raise AssertionError(k)
++    state.values[k][0]-=1
++print("D16_STATE_PASS 16 physical slots, 8 fault cases, 70 row traces")
++for name in ('d16_cli.py','d16_drain.py','d16_launcher.py','d16_state.py','worker_local.py','supervise.py'):
++    compile(Path(name).read_bytes(),name,'exec')
++for p in Path('.').glob('*.req'):
++    assert p.read_bytes()==(Path(os.environ['FROZEN_ORIG'])/p.name).read_bytes()
++assert len(list(Path('.').glob('*.req')))==256
++print('INPUTS_IDENTICAL 256')

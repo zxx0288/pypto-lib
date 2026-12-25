@@ -1,0 +1,364 @@
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -408,6 +408,30 @@
+         pending.host_us = (time.perf_counter_ns() - begin) // 1000
+         pending.old_pending = not event.query()
+
++    def prefetch_received(self, worker, rows):
++        # No outstanding flight. Only V1-confirmed imports may read source
++        # windows before the native poll. Never warm a local prefix or resume.
++        arrivals = [q for q in rows if not q.bound]
++        if (not arrivals or "native_direct_complete" not in self.values
++                or worker.online.stream != torch.npu.current_stream()
++                or not all(PendingImport.source(q) is not None for q in arrivals)
++                or not PendingImport.check_batch(arrivals)):
++            return None
++        self.routes.require_drained()
++        self.verify()
++        req = arrivals[0]
++        if self.owners[req.slot] is not None or req.computed >= self.context:
++            return None
++        req.blocks = tuple(tuple(g) for g in req.blocks)
++        src = producers(worker, req)
++        item = DirectInputs(src, self.layers, req.key, req.computed)
++        if not item.prefetch_window(src, len(self.layers)):
++            return None
++        item.window_lease = (PendingImport.source(req), PendingImport.addresses(src),
++                             tuple(req.private["pd_ready_import"][5]), req.private["allocation_handle"],
++                             req.blocks, torch.npu.current_stream())
++        return {req.key: item}
++
+     def prepare_inputs(self, worker, req):
+         if req.bound or "native_direct_complete" not in self.values:
+             raise RuntimeError("Expected a new direct row")
+@@ -445,6 +469,12 @@
+             if (impl is not transfer or prepared.key != req.key
+                     or "native_direct_complete" not in self.values):
+                 raise RuntimeError("Prepared input owner changed")
++            if hasattr(prepared, "window_lease"):
++                lease = (PendingImport.source(req), PendingImport.addresses(sources),
++                         tuple(req.private["pd_ready_import"][5]), req.private["allocation_handle"],
++                         req.blocks, torch.npu.current_stream())
++                if lease != prepared.window_lease or prepared.length != length:
++                    raise RuntimeError("Changed pre-poll import lease")
+             kwargs["prepared"] = prepared
+         if impl is transfer and "native_direct_complete" in self.values:
+             kwargs["direct_history"] = True
+--- a/integration/overlay/wzc_online/gap4.py
++++ b/integration/overlay/wzc_online/gap4.py
+@@ -8,6 +8,8 @@
+         raise
+     _gap4_guard = None
+
++WINDOW = os.getenv("PD_GAP5_WINDOW", "1") == "1"
++MIXED = os.getenv("PD_GAP5_MIXED", "1") == "1"
+ GUARD = os.getenv("PD_GAP4_GUARD", "1") == "1"
+ IMPORT = os.getenv("PD_GAP4_IMPORT", "1") == "1"
+ TAIL = os.getenv("PD_GAP4_TAIL", "1") == "1"
+@@ -113,6 +115,24 @@
+         from copy import copy
+         batch = copy(batch)
+         batch.finished_req_ids = set()
++    if MIXED and retired and len(rows) < len(ledger.live):
++        # EOS + spent retirement can leave other spent generations in live.
++        # They remain owned. Validate every one, including unscheduled holes.
++        live = ledger.live
++        slots = set()
++        for rid, q in live.items():
++            if (q.rid != rid or not q.ready or q.first_queued or not q.allow_lookahead
++                    or q.remaining < 0 or not 0 <= q.slot < 8 or q.slot in slots
++                    or owners[q.slot] != q.key or ledger.epochs[q.slot] != q.generation):
++                return False
++            slots.add(q.slot)
++        active = tuple(rid for rid in batch.num_scheduled_tokens
++                       if rid in live and live[rid].remaining)
++        if (tuple(r.rid for r in rows) != active or
++                set(active) != {k for k, q in live.items() if q.remaining}):
++            return False
++        return (ledger.defer_blocker(rows, terminal=True, delivery_only=True) is None and
++                ledger.pipeline_blocker(batch, terminal=True, drained=True, delivery_only=True) is None)
+     if (len(rows) != len(ledger.live)
+             or any(not r.ready or r.first_queued or r.remaining < 1 for r in rows)
+             or {r.rid for r in rows} != set(ledger.live)):
+--- a/integration/overlay/wzc_online/prefix_scheduler.py
++++ b/integration/overlay/wzc_online/prefix_scheduler.py
+@@ -27,7 +27,17 @@
+     if packet is None:
+         return
+     length, (pull, preserved, handle) = proof
+-    pages = preserved + pull.groups[0]
++    frozen = getattr(request, "_pd_frozen_receive", None)
++    request._pd_frozen_receive = None
++    if frozen is None:
++        pages = preserved + pull.groups[0]
++    else:
++        # Snapshot only descriptors on receive. Lease lifetime remains V1's.
++        rid, n, h, pages, kept, state, ring = frozen
++        if (rid != request.request_id or length != n or handle != h or len(preserved) != kept
++                or tuple(preserved) != pages[:kept] or tuple(pull.groups[0]) != pages[kept:]
++                or tuple(pull.groups[1]) != state or tuple(pull.groups[2]) != ring):
++            raise RuntimeError("Changed PD receive lease")
+     if (request.request_id != row.req_id or pull.request_id != row.req_id
+             or not request._d_imported or getattr(request, "_d_failed", False)
+             or not policy._owns_ring(request, handle) or packet.get("allocation_handle") != handle
+@@ -161,6 +171,13 @@
+         self.received.finish(request, target)
+         if _EARLY_IMPORT:
+             request._pd_ready_import = ((target, transfer) if target and transfer is not None else None)
++        if _EARLY_IMPORT and os.getenv("PD_GAP5_WINDOW", "1") == "1" and os.getenv("PD_K5_D8_GAPS", "1") == "1" and getattr(self, "max_num_running_reqs", None) == 8:
++            request._pd_frozen_receive = None
++            if target and transfer is not None:
++                pull, preserved, handle = transfer
++                request._pd_frozen_receive = (pull.request_id, target, handle,
++                    tuple(preserved) + tuple(pull.groups[0]), len(preserved),
++                    tuple(pull.groups[1]), tuple(pull.groups[2]))
+         request._pd_packed = None
+         if target and transfer is not None and self._versions is not None:
+             request._pd_packed = describe(self.kv_cache_manager, request, transfer[1], target, self._versions)
+--- a/integration/overlay/wzc_online/transfer_four.py
++++ b/integration/overlay/wzc_online/transfer_four.py
+@@ -361,6 +361,25 @@
+         self.used = False
+         self.reset = None
+         self.imported = None
++
++    def prefetch_window(self, src, depth):
++        # One bounded, slot-independent snapshot on the handoff stream.
++        # No destination, page table, validation cache or repair write here.
++        length = self.length
++        if (not _batch_window or length <= 0 or self.used or self.imported or self.reset
++                or depth < 1 or depth * min(PAGE, length) * (544 + 528 + 1) > 16 * 1024**2):
++            return False
++        if hasattr(self, "early_window"):
++            raise RuntimeError("Repeated window prefetch")
++        start = max(0, length - PAGE)
++        pieces = []
++        for i in range(depth):
++            pieces.extend(_read_window(src["window", i], start // PAGE,
++                                       (length + PAGE - 1) // PAGE, start, length))
++        raw = torch.cat(pieces)
++        encoded, mask = _encode_window(raw)
++        self.early_window = raw, encoded, mask
++        return True
+
+     def consume(self, src, slot, length):
+         if self.used or slot != self.key[1] or length != self.length:
+@@ -447,6 +466,9 @@
+     # Only native target pages are live at a fresh handoff. Preserve the
+     # generic path for a retained draft history or an empty prompt.
+     group_windows = _batch_window and length > 0 and draft_start == length
++    early_window = getattr(prepared, "early_window", None)
++    if early_window is not None and not group_windows:
++        raise RuntimeError("Prepared window lost its native layout")
+     pieces = []
+     views = []
+     windows = _window_layers(values, plan, len(layers))
+@@ -461,7 +483,8 @@
+             if group_windows and family == "window":
+                 if not bulk:
+                     destinations.append(windows[i][slot * 3:slot * 3 + 3])
+-                pieces.extend(_read_window(src[family, i], first, count, valid_start, length))
++                if early_window is None:
++                    pieces.extend(_read_window(src[family, i], first, count, valid_start, length))
+                 continue
+             dest = windows[i] if family == "window" else values["draft_window_cache"][i]
+             if family != "draft" or not cleared:
+@@ -475,7 +498,12 @@
+                 pieces.append(pages[idx, start:stop])
+                 views.append(dest[slot * 3 + block % 3, start:stop])
+     flags = []
+-    if pieces:
++    if early_window is not None:
++        window_raw, staged, mask = early_window
++        del prepared.early_window
++        pieces = [window_raw]  # same exceptional-scale repair and group fence
++        flags.append(mask)
++    elif pieces:
+         window_raw = torch.cat(pieces)
+         staged, mask = _encode_window(window_raw)
+         flags.append(mask)
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -835,6 +835,17 @@
+                         self._finish_held(held)
+                         held = None
+                     late_drain = False
++                warmed = None
++                if (GAPS and gap4.WINDOW and gap4.IMPORT and _EARLY_IMPORT and first
++                        and self.ledger.capacity == 8 and self.online.capture
++                        and batch is not None and batch.scheduled_new_reqs and not late_drain
++                        and self._flight is None and (join is None or not join.inputs) and held is None
++                        and not batch.preempted_req_ids and not batch.scheduled_cached_reqs.resumed_req_ids
++                        and not batch.partial_tail_offloads and not batch.num_invalid_spec_tokens
++                        and not getattr(batch, "new_block_ids_to_zero", None)
++                        and not getattr(batch, "kv_cache_block_copies", None)
++                        and getattr(batch, "private_circle_metadata", None)):
++                    warmed = self.online.request.prefetch_received(self, rows)
+                 if batch is not None:
+                     if late_drain:
+                         self._check_flight()
+@@ -844,13 +855,28 @@
+                     self._drain()
+                     drain_ns = time.perf_counter_ns() - t0
+                 self._check_flight()
++                if warmed:
++                    from .protocol import _Origin
++                    key, = warmed
++                    rid, slot, epoch = key
++                    req = self.ledger.live[rid]
++                    matching = [row for row in batch.scheduled_new_reqs if row.req_id == rid]
++                    if (req.key != key or req.bound or self.ledger.epochs[slot] != epoch
++                            or self.online.request.owners[slot] is not None
++                            or rid not in batch.num_scheduled_tokens or len(matching) != 1
++                            or req.computed != matching[0].num_computed_tokens
++                            or req.private != batch.private_circle_metadata.get(rid)):
++                        raise RuntimeError("Changed pre-poll admission")
++                    origin = _Origin(req.prompt, req.remaining, req.temperature, req.top_p,
++                                     req.seed, req.fixed_length)
++                    gap4.same_request(matching[0], origin, req.blocks)
+                 polled = time.perf_counter_ns()
+                 if packed is not None:
+                     packed_used = self.online.request.routes.accept_rows(packed, rows)
+                 # No generation admission implies no pending import stream.
+                 if sample is not None:
+                     sample["bind_begin"] = time.perf_counter_ns()
+-                bound = self._bind_rows(rows, join.inputs if join else None, ordered=early == "join") if first else self.online.bind(rows, wait=True)
++                bound = self._bind_rows(rows, warmed or (join.inputs if join else None), ordered=early == "join") if first else self.online.bind(rows, wait=True)
+                 bound_ns = time.perf_counter_ns()
+                 self._wave_id += 1
+                 wave = self._wave_id
+@@ -890,6 +916,7 @@
+                                                                and len(join.arrivals) > 1),
+                   join_prepared=join is not None, join_live=join_live, join_us=join_ns//1000,
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
++                  pre_poll_window=bool(warmed), mixed_delivery=bool(guarded_tail and retired and len(rows) < len(self.ledger.live)),
+                   early_import=bool(imports), import_count=len(imports), import_wait_us=import_wait_ns//1000,
+                   import_old_pending=bool(imports and imports[-1].old_pending),
+                   shadow_prepared=bool(join and join.shadow),
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -2342,7 +2342,10 @@
+                 // Recheck its GM sentinel on every watchdog pass. Never bypass a shared
+                 // input, skip another slot, or reorder the public reduction indices.
+                 const bool retry = slot.last_peer != ~0u;
+-                const bool scan = !retry || is_route_ready((slot.last_peer << 24) | 0x00ffffffu);
++                // A missed whole-peer prefix cannot veto published rows.
++                constexpr bool partial = kLowLatency && kFullTopology && kNumTopk == 6 &&
++                                         kFfnRows <= 64 && kFfnPeers == 8;
++                const bool scan = partial || !retry || is_route_ready((slot.last_peer << 24) | 0x00ffffffu);
+                 uint32_t waiting = 0;
+                 // Visit only unfinished inputs in ascending public FP32 order.
+                 // An unsuccessful bit stays in slot.pending for the next pass.
+@@ -2355,7 +2358,17 @@
+ #endif
+                     const bool is_shared_bit = kHasSharedExperts and bit == 0;
+                     const uint32_t topk_slot = is_shared_bit ? ConfigT::num_topk : (bit - uint32_t{kHasSharedExperts});
+-                    if (is_shared_bit ? state.shared_output_ready : is_route_ready(slot.meta[topk_slot])) {
++                    bool ready = is_shared_bit ? state.shared_output_ready : is_route_ready(slot.meta[topk_slot]);
++#if defined(MEGA_MHC_FFN)
++                    if constexpr (partial) {
++                        if (!is_shared_bit && !ready) {
++                            const uint32_t row = kConfig.get_combine_m_idx(topk_slot, slot.tok);
++                            const uint32_t owner = (slot.meta[topk_slot] >> 24) + 1u;
++                            ready = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, row)) == owner;
++                        }
++                    }
++#endif
++                    if (ready) {
+                         const uint32_t dst_row = static_cast<uint32_t>(asc_popc(slot.valid & ((1u << bit) - 1u)));
+                         copy_gm_to_ub(ub_reduce_inputs[s].ptr() + dst_row * ConfigT::hidden,
+                                       combine_input + kConfig.get_combine_m_idx(topk_slot, slot.tok) * ConfigT::hidden,
+@@ -2603,6 +2616,10 @@
+     struct { uint32_t tok = ~0u, valid = 0, pending = 0, last_peer = ~0u, meta[ConfigT::num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
+     comm::wait_until([&]() __aicore__ {
+         const uint32_t prev_rem = reduce.num_remaining_tokens;
++#if defined(MEGA_MHC_FFN)
++        // For a full 64-lane launch each lane owns at most one token.
++        const uint32_t prior_mask = slots[0].pending;
++#endif
+ #if defined(MOE_HC_POST) && defined(__DAV_VEC__)
+         uint32_t* prefetch_ptr = next_tail_tok >= hc_args.total_rows ? &hc_prefetch_tok : nullptr;
+ #else
+@@ -2620,7 +2637,11 @@
+         if (poll_epilogue() and reduce_done)
+             return true;
+         if constexpr (kLowLatency) {
+-            if (reduce.num_remaining_tokens == prev_rem)
++            if (reduce.num_remaining_tokens == prev_rem
++#if defined(MEGA_MHC_FFN)
++                && !(prior_mask & ~slots[0].pending)
++#endif
++            )
+                 comm::backoff();
+         }
+         return false;
+@@ -3351,6 +3372,11 @@
+     };
+     CombinePushState push{.m_idx_in_block = core_idx};
+
++#if defined(MEGA_MHC_FFN)
++    // A writer owns each (destination rank, slot, row) exclusively. Publish
++    // one bounded batch per writer. All other rows keep the final prefix.
++    uint32_t early_rows[4]{}, early_count = 0;
++#endif
+     const auto advance_combine_push = [&]() __aicore__ {
+         if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
+                 not comm::is_block_ready(kWorkspace, buffer, layout::kLinear2Ready,
+@@ -3388,12 +3414,35 @@
+             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, ConfigT::hidden,
+                           ConfigT::hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+             asc_unlock(PIPE_MTE3, stage_idx);
++#if defined(MEGA_MHC_FFN)
++            if constexpr (kLowLatency && kFullTopology && kNumTopk == 6 && kFfnRows <= 64 && kFfnPeers == 8) {
++                if (pool_block_idx < 4 && num_routed_m_blocks > 4 && early_count < 4)
++                    early_rows[early_count++] = combine_metadata;
++            }
++#endif
+         }
+
+         if (push.m_idx_in_block >= push.valid_m) {
+             push.m_idx_in_block = core_idx;
+             ++ push.pool_block_idx;
+-
++#if defined(MEGA_MHC_FFN)
++            if constexpr (kLowLatency && kFullTopology && kNumTopk == 6 && kFfnRows <= 64 && kFfnPeers == 8) {
++                if (push.pool_block_idx == 4 && early_count != 0) {
++                    // Reuse the original kCombineSent release sequence. This
++                    // signal covers only the stores issued by this AIV1.
++                    notify<PIPE_MTE3, PIPE_S>(kCommDone);
++                    wait<PIPE_MTE3, PIPE_S>(kCommDone);
++                    asc_sync_data_barrier(DSB_DDR);
++                    for (uint32_t j = 0; j < early_count; ++j) {
++                        const uint32_t row = early_rows[j] & 0x00ffffffu;
++                        const uint32_t dst_rank = early_rows[j] >> 24;
++                        asc_store_dev(sym_buffer.map(kWorkspace.token_dst_metadata.get_ptr(buffer, row),
++                                                     dst_rank), uint32_t{rank_idx + 1u});
++                    }
++                    asc_sync_data_barrier(DSB_DDR);
++                }
++            }
++#endif
+             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
+                 (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks)))
+                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+@@ -4199,6 +4248,20 @@
+         trap();
+     prepare_ffn_routes(args);
+ #if defined(__DAV_VEC__)
++    // Low latency does not use token_dst_metadata. Reserve exactly one
++    // uint32 per routed input (not the shared expert), in combine row order.
++    // No new dispatch can send a row here until this rank sends its route.
++    // The previous dispatch drained every remote store before final prefixes.
++    if constexpr (kFfnTopK == 6 && kFfnRows <= 64 && kFfnPeers == 8) {
++        using namespace deep_gemm::mega_moe::layout;
++        const Workspace<6> ws(Config<6>(kFfnPeers, kFfnPeers * kFfnLocal, kFfnRows, 6));
++        if (v41_official_entry::dimension(args, v41_official_entry::kWorkspaceArg, 0)
++                < static_cast<int64_t>(ws.get_num_bytes())) trap();
++        auto* local = v41_official_entry::data<uint8_t>(args, v41_official_entry::kWorkspaceArg);
++        for (uint32_t i = 2 * get_block_idx(args) + get_sub_block_id(args);
++             i < kFfnRows * 6; i += 64)
++            asc_store_dev(ws.token_dst_metadata.get_ptr(local, i), uint32_t{0});
++    }
+     // Every metadata reader can consume any producer's gate outputs.
+     constexpr uint32_t kRoutesReady = 10;
+     asc_sync_data_barrier(DSB_DDR);

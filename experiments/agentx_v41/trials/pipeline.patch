@@ -1,0 +1,293 @@
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker.py
+@@ -21,6 +21,7 @@
+ from vllm.v1.outputs import AsyncModelRunnerOutput
+
+ from ..base_worker import BaseWorker, audit, tag
++from .row_preview import ENABLED as _PREVIEW_ROWS, prepare_rows
+ from .protocol import WIDTH, Ledger, merge_output, verify_receipt
+
+ _EMPTY_POLL = os.getenv("PD_EMPTY_POLL") == "1"
+@@ -307,6 +308,13 @@
+                     )
+                     if keys != self._issued_keys:
+                         blocker = "binding_changed"
++            preview = None
++            if _PREVIEW_ROWS and blocker is not None and batch is not None and self.online.capture:
++                try:
++                    preview = prepare_rows(self, batch, None)
++                except BaseException:
++                    self._drain()
++                    raise
+             if blocker is not None:
+                 self._drain()
+             rows, out, order = [], None, None
+@@ -381,6 +389,7 @@
+                 vote_us=(voted - bound_ns) // 1000,
+                 issue_us=(time.perf_counter_ns() - voted) // 1000,
+                 overlap=overlap,
++                **(preview.stats() if preview is not None else {}),
+             )
+         answers = {}
+         if first:
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/buffers.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/buffers.py
+@@ -18,6 +18,7 @@
+
+ from .binding import producers
+ from .packed_prefix import FIELD, PackedHistory
++from .row_preview import apply_rows, bind_routes
+ from .protocol import CAPACITY, VOCAB, WIDTH
+ from .transfer_four import transfer
+ from .worker_routes import NativeRoutes, original_inputs
+@@ -292,7 +293,7 @@
+             self._binding = None
+             self._upload_tables(binding, previous)
+             self._binding = binding
+-        changed = self.routes.bind(owners) or changed
++        changed = bind_routes(self, owners) or changed
+         self.values["accepted_counts"].zero_()
+         self.size(len(rows))
+         return changed
+@@ -350,7 +351,7 @@
+         return dirty, slice(None) if previous is None else slice(first, last + 1)
+
+     def _upload_tables(self, binding, previous):
+-        dirty, span = self._update_rows(binding, previous)
++        dirty, span = apply_rows(self, binding, previous)
+         for name, table in self._tables.items():
+             if name not in dirty or name not in self.values:
+                 continue
+diff --git a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py
+new file mode 100644
+--- /dev/null
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py
+@@ -0,0 +1,162 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Private CPU row preparation. Only the ordinary post-drain bind can publish it."""
++import os
++from copy import copy
++from dataclasses import dataclass, replace
++from time import perf_counter_ns
++
++import numpy as np
++
++from .protocol import WIDTH, _Origin
++
++ENABLED = os.getenv("PD_ROW_PREVIEW") == "1"
++
++
++@dataclass
++class RowPreview:
++    previous: tuple
++    binding: tuple
++    tables: dict
++    dirty: set
++    span: slice
++    joining: bool
++    history: dict
++    elapsed_us: int = 0
++    live_at_end: bool = False
++    used: bool = False
++
++    def stats(self):
++        return dict(row_preview_us=self.elapsed_us, row_preview_hit=self.used,
++                    row_preview_join=self.joining, row_preview_live=self.live_at_end,
++                    row_preview_history=len(self.history))
++
++
++def _predict(ledger, batch, issued):
++    """Predict only slot, generation and sampling. A short row might survive."""
++    live = ledger.live
++    finished = batch.finished_req_ids
++    if not finished.issubset(live):
++        return None
++    active = {key for key, _ in issued}
++    keys = {}
++    used = set()
++    for rid, req in live.items():
++        if rid in finished:
++            continue
++        used.add(req.slot)
++        if not req.bound:
++            return None
++        # Never consider a predicted exit a free slot. The scheduler owns retirement.
++        if req.remaining <= 0 or (req.key in active and req.remaining <= WIDTH):
++            keys[rid] = None
++        else:
++            keys[rid] = req.replay_key
++    free = (i for i in range(len(ledger.epochs)) if i not in used)
++    for row in batch.scheduled_new_reqs:
++        slot = next(free, None)
++        if slot is None or row.req_id in live or row.req_id in keys:
++            return None
++        policy = _Origin.from_request(row.req_id, row.prompt_token_ids, row.sampling_params)
++        sample = (policy.temperature, policy.top_p, policy.seed) if policy.temperature else None
++        keys[row.req_id] = ((row.req_id, slot, ledger.epochs[slot] + 1), sample)
++    if not batch.num_scheduled_tokens.keys() <= keys.keys():
++        return None
++    return tuple(keys[rid] for rid in batch.num_scheduled_tokens if keys[rid] is not None)
++
++
++def _history(routes, binding):
++    """Pack surviving page IDs before drain. Never borrow the active upload mirror."""
++    planner = routes.planner
++    if planner is None or getattr(routes, "shadow", None) is not None:
++        return {}
++    packed = {}
++    for row, (owner, _) in enumerate(binding):
++        slot = planner._slots[owner[1]]
++        if slot.owner != owner or planner._rows[row] is slot:
++            continue
++        for pages, live in zip(slot.padded, slot.history, strict=True):
++            if live:
++                values = np.fromiter(pages, dtype=np.int32, count=len(live))
++                values.flags.writeable = False
++                packed[id(pages)] = (pages, values)
++    return packed
++
++
++def stage_rows(state, binding, joining):
++    """Reuse the original table builder with detached writes and immutable page templates."""
++    previous = state._binding
++    if not previous or not binding or binding == previous:
++        return None
++    # Pure appends already have a prepared KV bank. They do not move any survivor.
++    if joining and len(binding) > len(previous) and binding[:len(previous)] == previous:
++        return None
++    if len(binding) > len(state.owners) or state._upload_failed:
++        return None
++    shadow = copy(state)
++    shadow._tables = {k: t.clone() for k, t in state._tables.items() if k not in ("slot_ids", "generations")}
++    step = state._step_state
++    shadow._step_state = replace(step, slot_ids=step.slot_ids.clone(), generations=step.generations.clone())
++    for name in ("slot_ids", "generations"):
++        shadow._tables[name] = getattr(shadow._step_state, name)[state.rank]
++    dirty, span = shadow._update_rows(binding, previous)
++    return RowPreview(previous, binding, shadow._tables, dirty, span, joining, _history(state.routes, binding))
++
++
++def prepare_rows(worker, batch, joined):
++    flight = worker._flight
++    if (flight is None or flight.done() or batch.preempted_req_ids or batch.scheduled_encoder_inputs
++            or batch.scheduled_cached_reqs.resumed_req_ids or getattr(batch, "kv_cache_block_copies", None)
++            or getattr(batch, "new_block_ids_to_zero", None) or getattr(batch, "has_structured_output_requests", False)):
++        return None
++    event = getattr(worker, "_settle_event", None)
++    if event is not None and event.query():
++        return None
++    start = perf_counter_ns()
++    if joined is not None:
++        binding = tuple(row.replay_key for row in joined)
++    else:
++        with worker._lock:
++            binding = _predict(worker.ledger, batch, worker._issued_keys)
++    if flight.done():
++        return None
++    state = worker.online.request
++    preview = stage_rows(state, binding, bool(batch.scheduled_new_reqs))
++    if preview is not None:
++        preview.elapsed_us = (perf_counter_ns() - start) // 1000
++        preview.live_at_end = not flight.done()
++        state._row_preview = preview
++    return preview
++
++
++def apply_rows(state, binding, previous):
++    """Consume once after normal owner checks and require_drained, before the original upload."""
++    preview = getattr(state, "_row_preview", None)
++    if preview is None:
++        return state._update_rows(binding, previous)
++    if previous is not preview.previous or binding != preview.binding:
++        state._row_preview = None
++        return state._update_rows(binding, previous)
++    for name in preview.dirty:
++        state._tables[name].copy_(preview.tables[name])
++    preview.used = True
++    return preview.dirty, preview.span
++
++
++def bind_routes(state, owners):
++    preview = getattr(state, "_row_preview", None)
++    state._row_preview = None
++    if preview is None or not preview.used or not preview.history:
++        return state.routes.bind(owners)
++    upload = state.routes.upload
++    upload.row_history = preview.history
++    try:
++        return state.routes.bind(owners)
++    finally:
++        upload.row_history = None
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker_routes.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker_routes.py
+@@ -114,7 +114,12 @@
+             if not 0 <= n <= width or len(padded[row]) != width:
+                 raise ValueError("Invalid native history row")
+             if n:
+-                mirror[row, :n] = padded[row][:n]
++                history = getattr(self, "row_history", None)
++                entry = history.get(id(padded[row])) if history else None
++                if entry is not None and entry[0] is padded[row] and len(entry[1]) == n:
++                    mirror[row, :n] = entry[1]
++                else:
++                    mirror[row, :n] = padded[row][:n]
+             if n != width:
+                 mirror[row, n:].fill(0)
+         self.pending = True
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/test_pd6.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/test_pd6.py
+@@ -426,3 +426,47 @@
+     req.ready = False
+     with pytest.raises(RuntimeError, match="First position"):
+         ledger.preview(req, 2, [1, 2])
++
++
++def test_preview_does_not_recycle_a_predicted_exit():
++    from v41_pd.decode.row_preview import _predict
++
++    a = protocol.Request("a", 0, 1, [8], (), 3, ready=True)
++    b = protocol.Request("b", 1, 1, [7], (), 24, ready=True)
++    ledger = protocol.Ledger(4096)
++    ledger.live.update(a=a, b=b)
++    ledger.epochs[:2] = [1, 1]
++    incoming = SimpleNamespace(
++        req_id="c", prompt_token_ids=[2],
++        sampling_params=SimpleNamespace(temperature=1.0, top_p=0.8, seed=32, max_tokens=50),
++    )
++    batch = SimpleNamespace(
++        finished_req_ids=set(), scheduled_new_reqs=[incoming], num_scheduled_tokens={"b": 6, "c": 1}
++    )
++    issued = (a.replay_key, b.replay_key)
++    assert _predict(ledger, batch, issued) == (b.replay_key, (("c", 2, 1), (1.0, 0.8, 32)))
++    batch.finished_req_ids.add("a")
++    assert _predict(ledger, batch, issued) == (b.replay_key, (("c", 0, 2), (1.0, 0.8, 32)))
++    assert ledger.epochs[:3] == [1, 1, 0] and a.remaining == 3 and set(ledger.live) == {"a", "b"}
++
++
++@pytest.mark.parametrize("mismatch", ["order", "seed", "epoch", "survivor", "previous"])
++def test_row_preview_discards_unconfirmed_rows(mismatch):
++    from v41_pd.decode.row_preview import apply_rows
++
++    previous = ((("a", 0, 1), None), (("b", 1, 1), None))
++    b = previous[1]
++    c = (("c", 0, 2), (1.0, 0.8, 32))
++    preview = SimpleNamespace(previous=previous, binding=(b, c), used=False)
++    state = SimpleNamespace(_row_preview=preview, _update_rows=lambda rows, old: "original")
++    actual = {
++        "order": (c, b),
++        "seed": (b, (c[0], (1.0, 0.8, 33))),
++        "epoch": (b, (("c", 0, 3), c[1])),
++        "survivor": previous,
++        "previous": (b, c),
++    }[mismatch]
++    if mismatch == "previous":
++        previous = tuple(list(previous))
++    assert apply_rows(state, actual, previous) == "original"
++    assert state._row_preview is None and not preview.used

@@ -1,0 +1,52 @@
+diff --git a/local_ready.py b/local_ready.py
+--- a/local_ready.py
++++ b/local_ready.py
+@@ -25,6 +25,7 @@
+ class LocalReady:
+     signature: tuple
+     event: object
++    prefix: object = None
+
+     def source(self, req):
+         packet = req.private or {}
+@@ -46,7 +47,7 @@
+     for row in batch.scheduled_new_reqs:
+         receipts.pop(row.req_id, None)
+
+-def record(receipts, batch, local, waiting, stream):
++def record(receipts, batch, local, waiting, stream, *, worker=None):
+     if torch.npu.current_stream() != stream:
+         return
+     packets = getattr(batch, 'private_circle_metadata', None) or {}
+@@ -62,4 +63,13 @@
+             if done is None:
+                 done = torch.npu.Event()
+                 done.record(stream)
+-            receipts[rid] = LocalReady(sig, done)
++            prefix = None
++            if worker is not None and len(local.num_scheduled_tokens) == 1:
++                from types import SimpleNamespace
++                from wzc_online.kv import producers
++                from wzc_online.transfer_four import PrefixCheck, _batch_window
++                if _batch_window:
++                    origin = SimpleNamespace(blocks=request.block_ids, private=packets[rid],
++                                             prompt=request.prompt_token_ids)
++                    prefix = PrefixCheck(producers(worker, origin), worker.online.request.layers, n)
++            receipts[rid] = LocalReady(sig, done, prefix)
+diff --git a/worker_local.py b/worker_local.py
+--- a/worker_local.py
++++ b/worker_local.py
+@@ -252,7 +252,12 @@
+                         raise ValueError("Unexpected native token on local prefix")
+                     self._local_out=merge_output(out,[],{})
+                     from local_ready import record
+-                    record(self._local_ready,batch,local,self._split.waiting,self.online.stream)
++                    import os
++                    front = (os.getenv("PD_LOCAL_MASK_EARLY") == "1" and os.getenv("PD_KV_SPLIT_FENCE") == "1"
++                             and os.getenv("PD_SAFE_TURNOVER") == "1" and d is not None
++                             and d.num_scheduled_tokens and self.ledger.capacity == 8)
++                    record(self._local_ready,batch,local,self._split.waiting,self.online.stream,
++                           worker=self if front else None)
+             audit("local_prefix",wave=self._wave_id+1,rank=self.online.rank,
+                   rows=len(local.num_scheduled_tokens) if local else 0,entered_ns=start)
+         try:

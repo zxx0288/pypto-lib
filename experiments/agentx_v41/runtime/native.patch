@@ -1,0 +1,208 @@
+diff --git a/_prompt_ids.c b/_prompt_ids.c
+new file mode 100644
+--- /dev/null
++++ b/_prompt_ids.c
+@@ -0,0 +1,42 @@
++#define PY_SSIZE_T_CLEAN
++#include <Python.h>
++
++/* Caller retains this independent list. No conversion of bool or __index__ objects. */
++static PyObject *checked(PyObject *self, PyObject *args) {
++    PyObject *input;
++    long vocab;
++    if (!PyArg_ParseTuple(args, "Ol", &input, &vocab))
++        return NULL;
++    if (!PyList_CheckExact(input) && !PyTuple_CheckExact(input)) {
++        PyErr_SetString(PyExc_TypeError, "Expected a built-in list or tuple");
++        return NULL;
++    }
++    PyObject *items = PySequence_List(input);
++    if (!items)
++        return NULL;
++    const Py_ssize_t n = PyList_GET_SIZE(items);
++    if (n == 0)
++        goto invalid;
++    for (Py_ssize_t i = 0; i < n; ++i) {
++        PyObject *token = PyList_GET_ITEM(items, i);
++        if (!PyLong_CheckExact(token))
++            goto invalid;
++        int overflow = 0;
++        const long value = PyLong_AsLongAndOverflow(token, &overflow);
++        if (overflow || value < 0 || value >= vocab)
++            goto invalid;
++    }
++    return items;
++invalid:
++    Py_DECREF(items);
++    PyErr_SetString(PyExc_ValueError, "Empty or invalid V4.1 token IDs");
++    return NULL;
++}
++static PyMethodDef methods[] = {
++    {"checked", checked, METH_VARARGS, "Snapshot and validate exact integer IDs."},
++    {NULL, NULL, 0, NULL}
++};
++static struct PyModuleDef module = {
++    PyModuleDef_HEAD_INIT, "_prompt_ids", NULL, -1, methods
++};
++PyMODINIT_FUNC PyInit__prompt_ids(void) { return PyModule_Create(&module); }
+diff --git a/activate.sh b/activate.sh
+new file mode 100644
+--- /dev/null
++++ b/activate.sh
+@@ -0,0 +1,23 @@
++# Source only inside the private copy. The host provides vLLM and the compiled packages.
++PD_ADAPTER=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || return 1
++PD_ROOT=$(realpath "$PD_ADAPTER/..") || return 1
++PD_LIB="$PD_ROOT/ports/pypto-lib"
++PD_SERVING="$PD_ROOT/ports/pypto-serving"
++PD_MODEL="$PD_LIB/models/deepseek_v4_1_flash_pd6"
++PD_DECODER="$PD_LIB/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel"
++for file in "$PD_MODEL/decode_metadata.py" "$PD_DECODER/v41_rank.py" "$PD_SERVING/pypto_serving/model/deepseek_v41/dspark_runtime.py" "$PD_ADAPTER/overlay/wzc_online/worker.py"; do
++    test -s "$file" || { echo "Missing refreshed source: $file" >&2; return 2; }
++done
++if [[ "${PYPTO_V41_DSPARK_K:-5}" != 5 || "${PYPTO_V41_DECODE_BATCH:-10}" != 10 ]]; then
++    echo "The PD6 Worker requires K5. Use a fresh shell for another ABI." >&2
++    return 3
++fi
++export PYPTO_V41_DSPARK_K=5 PYPTO_V41_DECODE_BATCH=10 PD_ADAPTER PD_ROOT PD_LIB PD_SERVING PD_MODEL PD_DECODER
++export PYPTO_LIB_ROOT="$PD_LIB"
++if [[ -n "${PD_NEW_SITE:-}" ]]; then
++    for pkg in pypto simpler; do
++        test -e "$PD_NEW_SITE/$pkg/__init__.py" || { echo "Incomplete package: $pkg" >&2; return 4; }
++    done
++    export PYTHONPATH="$PD_NEW_SITE${PYTHONPATH:+:$PYTHONPATH}"
++fi
++export PYTHONPATH="$PD_ADAPTER/overlay:$PD_DECODER:$PD_MODEL:$PD_LIB:$PD_SERVING${PYTHONPATH:+:$PYTHONPATH}"
+diff --git a/flags31-full.sh b/flags31-full.sh
+new file mode 100644
+--- /dev/null
++++ b/flags31-full.sh
+@@ -0,0 +1,6 @@
++# Source before importing scheduler and worker in a separately rebuilt D31 deployment.
++# No graph or prefix-mode changes here. Keep the previous toggles explicit.
++export PD_REUSE_PACKED=1 PD_FAST_IDS=1 PD_BATCH_WINDOW=1 PD_ASYNC_TAIL=1
++export PD_WINDOW_TIMES=1 PD_COMPACT_HISTORY=1 PD_EMPTY_POLL=1
++export PD_COMPACT_PROMPT=1 PD_TRIM_ROUTES=1 PD_BOUNDED_CLEAR=1 PD_SPARSE_REPAIR=1
++export PD_POST_VOTE=0 PD_EMPTY_ADMIT=1
+diff --git a/guard_adapter.py b/guard_adapter.py
+new file mode 100644
+--- /dev/null
++++ b/guard_adapter.py
+@@ -0,0 +1,47 @@
++"""Fail before model startup when the verified environment is incomplete."""
++import json
++from pathlib import Path
++import sys
++from importlib.util import find_spec
++from wzc_online.source import verify, sha
++
++root = Path(__file__).resolve().parent
++base = (root / "adapt027").resolve()
++role = sys.argv[1]
++if role not in ("prefill", "decode"):
++    raise RuntimeError("Unexpected role")
++print(role, verify(full=False), flush=True)
++if role == "decode":
++    import os
++    cann = base / "cann-9.3.0-private" / "lib64"
++    if (Path(os.environ["ASCEND_HOME_PATH"]) / "lib64").resolve() != cann.resolve():
++        raise RuntimeError("Unexpected CANN libraries")
++    if Path(os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[1]).resolve() != cann.resolve():
++        raise RuntimeError("Unexpected CANN search order")
++    for item in [cann, cann / "libascendcl.so", cann / "libruntime.so"]:
++        info = item.stat()
++        if info.st_uid != os.getuid() or info.st_mode & 0o022:
++            raise RuntimeError(f"Unsafe library permissions on {item}")
++    lib = base / "shmem-v1.9.0/install/shmem/lib"
++    if Path(os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0]).resolve() != lib.resolve():
++        raise RuntimeError("Unexpected SHMEM library path")
++    if not (lib / "libshmem.so").is_file():
++        raise RuntimeError("Missing Torch NPU SHMEM library")
++    graph = Path(os.environ["DSPARK_V41_DECODE"]).resolve()
++    digest = os.environ["DSPARK_V41_SHA256"]
++    record = json.loads((graph / "kernel.json").read_text())
++    manifest = (graph / record["manifest"]).resolve()
++    if not manifest.is_relative_to(graph) or record["sha256"] != digest or sha(manifest) != digest:
++        raise RuntimeError("Wrong graph")
++    for name in ("pypto", "simpler"):
++        spec = find_spec(name)
++        if not spec or not Path(spec.origin).resolve().is_relative_to(root / "site"):
++            raise RuntimeError(f"{name} unresolved in the isolated environment")
++    if not (root / "evidence" / "graph_verified.json").is_file():
++        raise RuntimeError("Complete CPU graph validation before queueing Decode")
++    verified = json.loads((root / "evidence" / "graph_verified.json").read_text())
++    if verified["graph"] != digest or verified["source"] != verify(full=False)["tree_sha256"]:
++        raise RuntimeError("Graph validation and Worker environment disagree")
++    for rel, checksum in verified["files"].items():
++        if sha(base / rel) != checksum:
++            raise RuntimeError(f"Stale validation of {rel}")
+diff --git a/guard_native.py b/guard_native.py
+new file mode 100644
+--- /dev/null
++++ b/guard_native.py
+@@ -0,0 +1,65 @@
++"""Check the D-only artifact and the effective rank environment before serving."""
++import hashlib
++from importlib.util import find_spec
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++ROOT = Path(__file__).resolve().parent
++PIN = "898623133ccf5ed08943736366a40aedb71c236bcea9e84d343bb9c7129ec919"
++SOURCE = "e785372f2ad4e867e6173f1585f927f12caaacf018f9f4508a3353465e19b0b6"
++
++
++def check_allocation(grant, visible, args):
++    if not grant or len(args) != 7:
++        raise RuntimeError("Missing D allocation or arguments")
++    cards = [int(v) for v in grant.split(",")]
++    device, port, dp, rank, _, rpc, tp = args
++    row = int(rank)
++    if (sorted(cards) != list(range(8)) or visible != device or not 0 <= row < 8
++            or int(device) != row or (int(dp), int(tp), int(port), int(rpc)) != (8, 1, 27200+row, 22322)):
++        raise RuntimeError("Unexpected D rank, port or card mapping")
++
++
++def verify_candidate():
++    from wzc_online.source import verify, VLLM, PLUGIN
++    roots = dict(VLLM=VLLM, PLUGIN=PLUGIN)
++    for key, entries in json.loads((ROOT/"prefix_pins.json").read_text()).items():
++        for name, digest in entries.items():
++            if hashlib.sha256((roots[key]/name).read_bytes()).hexdigest() != digest:
++                raise RuntimeError(f"Changed prefix runtime file {name}")
++    graph = (ROOT/"graph").resolve(strict=True)
++    if (Path(os.environ["DSPARK_V41_DECODE"]).resolve(strict=True) != graph
++            or os.environ["DSPARK_V41_SHA256"] != PIN or os.environ["DSPARK_V41_MODE"] != "capture"
++            or os.environ["DSPARK_V41_REQUANTIZE"] != "1"):
++        raise RuntimeError("Wrong graph, digest or runtime mode")
++    for flag, value in {'PD_COMPACT_PROMPT': 1, 'PD_FAST_IDS': 1, 'PD_BATCH_WINDOW': 1, 'PD_POST_VOTE': 0, 'PD_TRIM_ROUTES': 1, 'PD_BOUNDED_CLEAR': 1, 'PD_REUSE_PACKED': 1, 'PD_SPARSE_REPAIR': 1, 'PD_COMPACT_HISTORY': 1, 'PD_ASYNC_TAIL': 1, 'PD_WINDOW_TIMES': 1, 'PD_EMPTY_POLL': 1, 'PD_EMPTY_ADMIT': 1}.items():
++        if os.getenv(flag) != str(value):
++            raise RuntimeError(f"Wrong D31 setting {flag}")
++    for key,val in {'PD_D5_RECEIVE_WINDOW': '1', 'PD_SETTLE_DELIVERY': '1', 'PD_PREPARE_JOIN': '1', 'PD_PRIVATE_RESET': '1', 'PD_EARLY_IMPORT': '1', 'PD_BATCH_JOIN': '1', 'PD_SHADOW_TABLES': '1', 'PD_DIRECT_TABLES': '1', 'PD_SINGLE_JOIN': '1', 'PD_WINDOW_TIMES': '1'}.items():
++        if os.environ.get(key)!=val:
++            raise RuntimeError("Bad combination setting "+key)
++    files = json.loads((ROOT/"release.json").read_text())
++    for name, digest in files.items():
++        path = ROOT/name
++        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
++            raise RuntimeError(f"Changed D release file {name}")
++        if name.startswith("overlay/wzc_online/") and path.suffix == ".py":
++            module = "wzc_online" if path.stem == "__init__" else f"wzc_online.{path.stem}"
++            spec = find_spec(module)
++            if spec is None or Path(spec.origin).resolve() != path.resolve():
++                raise RuntimeError(f"Wrong D module source for {module}")
++    if verify(full=False)["tree_sha256"] != SOURCE:
++        raise RuntimeError("Wrong 0.27 Ascend environment")
++    if (ROOT/"overlay/evidence/kv-trial-mode").read_text().strip() != "native_direct_mla":
++        raise RuntimeError("Wrong D direct KV source")
++    # Same adapter checks as the base image, using the newly verified evidence.
++    subprocess.run([sys.executable, "-B", "-P", str(ROOT/"guard_adapter.py"), "decode"], check=True)
++    print("D_NATIVE_VERIFIED", ROOT.name, PIN, flush=True)
++
++
++if __name__ == "__main__":
++    check_allocation(os.environ.get("TASK_DEVICE"), os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), sys.argv[1:])
++    verify_candidate()

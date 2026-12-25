@@ -1,0 +1,559 @@
+diff --git a/backend.py b/backend.py
+new file mode 100644
+--- /dev/null
++++ b/backend.py
+@@ -0,0 +1,23 @@
++import asyncio,time,json
++from aiohttp import web
++async def backend(r):
++    port=r.transport.get_extra_info('sockname')[1]
++    role='P' if port in ports[:8] else 'D'
++    rid=r.headers['X-Request-Id']
++    data=await r.json()
++    stats[role+str(ports.index(port)%8)]+=1
++    active[role]+=1
++    stats[role+'_peak']=max(stats[role+'_peak'],active[role])
++    try:
++        req='chatcmpl-'+rid
++        if role=='P':
++            assert data['kv_transfer_params']['do_remote_decode'] and data['max_tokens']==1
++            await asyncio.sleep(delay)
++            layout=dict(layout_version=1,group_id=2,physical_block_size=128,window_size=128,in_flight_tokens=6,blocks_per_allocation=2,pool_type='private',allocation_handle=0,valid_length=127,confirmed_length=127,window_start=0,first_page_offset=0,last_page_valid_length=127,page_order=[1])
++            params=dict(do_remote_prefill=True,do_remote_decode=False,remote_engine_id='fixture',remote_host=host,remote_request_id=req,remote_port=port,remote_ptp_size=1,remote_multi_nodes_meta_mapping={},last_token_id=1,remote_block_ids=[[1],[2],[1],[1]],num_prompt_blocks=8,private_circle_layout=layout)
++            return web.json_response(dict(id=req,kv_transfer_params=params,usage=dict(prompt_tokens=128,completion_tokens=1,total_tokens=129)))
++        assert data['kv_transfer_params']['remote_request_id']==req
++        obj=dict(id=req,object='chat.completion.chunk',created=int(time.time()),model='deepseek-v41',choices=[dict(index=0,delta=dict(role='assistant',content='a'),finish_reason='length')],usage=dict(prompt_tokens=128,completion_tokens=1,total_tokens=129))
++        return web.Response(body=b'data: '+json.dumps(obj).encode()+b'\n\ndata: [DONE]\n\n',content_type='text/event-stream')
++    finally:
++        active[role]-=1
+diff --git a/cpu_restore.py b/cpu_restore.py
+new file mode 100644
+--- /dev/null
++++ b/cpu_restore.py
+@@ -0,0 +1,264 @@
++"""Check the serving DSpark consumer through argument ordering without importing an NPU backend."""
++from pathlib import Path
++import hashlib
++import json
++import os
++import sys
++import tempfile
++from types import SimpleNamespace as NS
++from unittest.mock import patch
++
++if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0" or os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "-1":
++    raise RuntimeError("Require the device-free interpreter")
++if not __debug__:
++    raise RuntimeError("Assertions required for validation")
++
++import torch
++from prepare_v41 import specialize
++from v41_rank import restore_decode
++import dspark_kernel as dk
++from pypto.ir.param_info import _to_torch_dtype
++from pypto.runtime.shmem_gloo import COMM_CONTEXT_SIZE, carve_window_layout, pack_comm_context
++from wzc_online.buffers import BatchState
++from wzc_online.protocol import Request
++from wzc_online.worker_routes import check_signature, LAYERS, EXTRA
++from dspark_kernel import _parameter_map
++"""Small synthetic metadata for a shape check. Never used as model weights or a request."""
++from contextlib import contextmanager
++import json
++from pathlib import Path
++import tempfile
++
++
++@contextmanager
++def geometry():
++    text = dict(model_type="deepseek_v41_text", vocab_size=129280, num_hidden_layers=40, hidden_size=5120,
++                num_attention_heads=64, head_dim=512, max_position_embeddings=1048576, hc_mult=3,
++                rms_norm_eps=1e-6, compress_ratios=[0]*2 + [2]*18 + [1]*20,
++                kv_source_layer_ids=[2,8,14,20], index_source_layer_ids=[2,8,14,20,24,28,32,36],
++                candidate_source_layer_id=20, engram_layer_ids=[])
++    with tempfile.TemporaryDirectory() as tmp:
++        path = Path(tmp)
++        (path/"config.json").write_text(json.dumps(dict(model_type="deepseek_v41", text_config=text)))
++        yield path
++
++def check_tensors(values, params):
++    checked = set()
++    for key, v in values.items():
++        if key not in params or not hasattr(v, "shape"):
++            continue
++        p = params[key]
++        if v.dtype != _to_torch_dtype(p.dtype):
++            raise ValueError((key, v.dtype, p.dtype))
++        if len(p.shape) != v.ndim or any(isinstance(w, int) and w > 0 and w != a for a,w in zip(v.shape,p.shape)):
++            raise ValueError((key, v.shape, p.shape))
++        checked.add(key)
++    if len(checked) < 43 or tuple(values["accepted_ids"].shape) != (16,6):
++        raise ValueError(("Insufficient coverage", len(checked)))
++    return checked
++
++
++def check_bindings(artifact, values, templates):
++    from pypto_serving.model.deepseek_v41.dspark_resources import _DRAFT_MODEL_KEYS, _MARKOV_MODEL_KEYS
++    from pypto_serving.model.deepseek_v41.weight_loader import _DECODE_WEIGHT_FIELDS, DecodeWeightLayout
++    import decode_fwd
++
++    metadata = artifact.metadata
++    first_context = metadata.comm_context_bindings[0][0]
++    params = _parameter_map(metadata.parameters[:first_context])
++    expected = params.keys() - templates.keys() - {"routed_w1", "routed_w2", "routed_w3"}
++    layout = DecodeWeightLayout.from_lib(decode_fwd, tp_size=1)
++    backbone = expected & _DECODE_WEIGHT_FIELDS
++    if "wqkv" not in backbone or any(layout.slots(key) <= 0 for key in backbone):
++        raise ValueError("Missing backbone layout")
++    extra = {"draft_" + key for key in _DRAFT_MODEL_KEYS - {"window_cache"}}
++    extra.update({"markov_" + key for key in _MARKOV_MODEL_KEYS})
++    extra.update({"final_norm_weight", "target_embedding_weight", "lm_head_weight"})
++    weights = backbone | extra
++    if weights & values.keys() or expected - weights - values.keys() or weights - expected:
++        raise ValueError(("Weight or state mismatch", sorted(weights & values.keys()),
++                          sorted(expected - weights - values.keys()), sorted(weights - expected)))
++    print("Bindings", len(expected), "inputs", len(backbone), "backbone", len(extra),
++          "draft and head", len(expected & values.keys()), "state and scalar")
++
++
++
++
++
++def pools(device, count):
++    # Use separate backing allocations including a nonzero aligned origin.
++    modules = {}
++    for layer in LAYERS:
++        rows = 128 if layer == 20 else 64
++        stride = 58368 if layer == 20 else 65536
++        raw = torch.empty(count * stride + 128, dtype=torch.uint8, device=device)[64:-64].view(count, stride)
++        planes = tuple(raw[:, rows * start:rows * (start + width)].view(count, rows, 1, width)
++                       for start, width in [(0, 320), (320, 64), (384, 4)])
++        name = f"model.layers.{layer}.self_attn."
++        modules[name+"long_kv_cache"] = NS(kv_cache=[planes[0]])
++        modules[name+"indexer.k_cache"] = NS(kv_cache=[planes[1:]])
++    return NS(vllm_config=NS(compilation_config=NS(static_forward_context=modules)),
++              model_runner=NS(kv_cache_config=NS(kv_cache_groups=[NS(layer_names=list(modules))])))
++
++
++def shape_tensor(name, param):
++    shape = list(param.shape)
++    if -1 in shape:
++        assert name in ("draft_embedding_weight", "target_embedding_weight") and shape == [-1, 5120]
++        shape[0] = 129280
++    return torch.empty(shape, dtype=_to_torch_dtype(param.dtype), device="meta")
++
++
++def check(path, pin, checkpoint):
++    from wzc_online.protocol import validate_slots
++    capacity = validate_slots(int(os.environ.get("D_MAX_NUM_SEQS", "5")))
++    fused = specialize("native_w13")
++    assert (fused.ROWS, fused.PADDED_ROWS, fused.TARGET_ROWS) == (6, 96, 96)
++    with tempfile.TemporaryDirectory() as scratch, geometry() as small:
++        try:
++            restore_decode(path, Path(scratch), "0" * 64)
++        except ValueError as e:
++            assert "pinned native W13" in str(e)
++        else:
++            raise AssertionError("digest mismatch not rejected")
++        base=Path(os.environ["Q"])/"orig/cache/decode"
++        old=json.loads((base/"kernel.json").read_bytes())
++        assert old["request"]["decode_batch"]==8
++        try:
++            restore_decode(base, Path(scratch), old["sha256"])
++        except ValueError as e:
++            assert "Incompatible DSpark request layout" in str(e),str(e)
++        else:
++            raise AssertionError("D8 graph incorrectly accepted")
++        for invalid in (0,17,18,True):
++            try:
++                validate_slots(invalid)
++            except ValueError:
++                pass
++            else:
++                raise AssertionError(invalid)
++        artifact = restore_decode(path, Path(scratch), pin)
++        meta = artifact.metadata
++        first = meta.comm_context_bindings[0][0]
++        assert first == 157 and len(meta.parameters) == 167
++        kernel = dk.DSparkRankKernel.__new__(dk.DSparkRankKernel)
++        kernel.artifact = artifact
++        kernel.info = info = dk._parameter_map(meta.parameters[:first])
++        check_signature(info)
++        kernel.parameters = tuple(info)
++        kernel.config = NS(platform="a5", device_id=0)
++        kernel.native_w13 = None
++        slots = dk._communication_templates(artifact)
++        sizes = (COMM_CONTEXT_SIZE,) + tuple(t.nbytes for t in slots.values())
++        offsets, window = carve_window_layout(sizes)
++        assert len(slots) == 10 and not any(x+n > y for x,n,y in zip(offsets, sizes, [*offsets[1:], window]))
++        for rank in range(8):
++            packed = pack_comm_context(rank, 8, window, [window*(i+1) for i in range(8)])
++            assert len(packed) == COMM_CONTEXT_SIZE
++        kernel._bound = dict(slots)
++        for key in ("routed_w1", "routed_w2", "routed_w3"):
++            kernel._bound[key] = shape_tensor(key, info[key])
++        kernel.inputs = frozenset(info).difference(kernel._bound)
++        assert len(kernel.inputs) == 144 and EXTRA <= kernel.inputs
++        prototype = BatchState(small, None, 0, "cpu", {}, 512, capacity)
++        prototype.routes.attach(pools("cpu", 64), prototype.ptrs)
++        check_bindings(artifact, prototype.values, slots)
++        weights = {key:shape_tensor(key, info[key]) for key in kernel.inputs - prototype.values.keys()}
++        assert weights and not EXTRA.intersection(weights)
++        del prototype
++        print("consumer", len(kernel.inputs), "inputs", len(weights), "meta weights", window, "window", flush=True)
++        checks = []
++        for rank, context, count in [(i,512,64) for i in range(8)] + [(3,131072,2048), (7,1048576,19946)]:
++            device = "cpu" if context == 512 else "meta"
++            state = BatchState(small, kernel, rank, device, weights, context, capacity)
++            assert not any(f"native_raw_{n}" in state.values for n in LAYERS)
++            state.routes.attach(pools(device, count), state.ptrs)
++            assert state.values.keys() == kernel.inputs
++            assert len(state.values["native_direct_complete"]) == 16
++            # HBG gets B_DYN for this writable view from the C2A table.
++            assert state.values["c2a_index_block_table"].size(0)==16
++            assert tuple(state.values["draft_head_hidden"].shape)==(16,5,5120)
++            assert tuple(state.values["draft_ids"].shape)==(16,5)
++            assert tuple(state.values["confidences"].shape)==(16,5)
++            span = (context+127)//128
++            for layer in LAYERS:
++                assert tuple(state.values[f"native_history_{layer}"].shape) == (16,span)
++                raw = state.values[f"native_raw_{layer}"]
++                assert raw.storage_offset() == 64 and raw.size(0) == count and raw.is_contiguous()
++            assert len(state.values["native_c1a_lookup"]) == (state.routes.pooled or capacity * span)+1
++            for n in ("c1a", "c2a"):
++                assert state.values[f"{n}_index_block_table"] is state.values[f"target_{n}_table"]
++            checked = check_tensors(state.values, info)
++            assert len(checked) == len(kernel.inputs)-3
++            def describe(params, aliases, args, **options):
++                # Stop exactly at the NPU adapter boundary. Do not construct a device call frame.
++                assert params is meta.parameters or tuple(params) == tuple(meta.parameters)
++                assert len(args) == 157 and options["append_contexts"]
++                assert options["distributed_indices"] == tuple(i for _, i in meta.comm_context_bindings)
++                for arg, key in zip(args, kernel.parameters, strict=True):
++                    original = kernel._bound[key] if key in kernel._bound else state.values[key]
++                    assert arg is original, key
++                    if info[key].shape is not None:
++                        assert arg.layout == torch.strided and arg.is_contiguous(), key
++                return True
++            rows = []
++            for i in range(capacity):
++                req = Request(str(i), i, 1, [1]*257, (), 19, True)
++                if state.routes.pooled:
++                    state.routes.leases[req.key]=(i*4,4)
++                    for name,table in state._page_tables:
++                        if name in bu._LONG_TABLES:
++                            table[i,:4]=torch.arange(i*4,i*4+4)
++                state.owners[i] = req.key
++                state.routes.stage(req.key, 257, {l:(t,[i*3+1,i*3+2,i*3+3],2)
++                                                for l,t in zip(LAYERS,state.routes.raw,strict=True)})
++                state.routes.publish(req.key)
++                rows.append(req)
++            with patch.object(dk, "describe_kernel_call", describe):
++                for n in (*range(capacity+1), *range(capacity-1, -1, -1)):
++                    state.bind(rows[:n][::-1])
++                    state.verify()
++                    if device == "cpu":
++                        assert state.values["slot_ids"][:n].tolist() == list(reversed(range(n)))
++                        assert (state.values["slot_ids"][n:] == -1).all()
++                        for name, pages in state._page_tables:
++                            for idx in range(n):
++                                assert torch.equal(state.values[name][idx], pages[n-idx-1])
++                    assert state.values["local_moe_tokens"] == state.values["attention_count"] == n*6
++                    assert kernel._prepare(state.values) is True
++            checks.append(dict(rank=rank,context=context,device=device,native_blocks=count,rows=f"0-{capacity}",
++                               checked_tensors=len(checked),lookup=len(state.values["native_c1a_lookup"])))
++            print("checked", checks[-1], flush=True)
++            del state
++        assert "torch_npu" not in sys.modules
++        return dict(graph=pin, bad_pin_rejected=True, old_layout_rejected=True, invalid_capacity_rejected=True, total_params=len(meta.parameters),
++                    calls_per_context=2*capacity+1, slots_bytes={k:t.nbytes for k,t in slots.items()}, inputs=len(kernel.inputs), parameters=first, weights=len(weights),
++                    extras=sorted(EXTRA), contexts=checks, shmem_slots=len(slots), shmem_bytes=window,
++                    runtime=artifact.runtime_name, adapter_call=False, weights_loaded=False, torch_npu=False)
++
++
++
++if __name__ == "__main__":
++    assert not os.environ.get("TASK_DEVICE") and os.environ["PYPTO_V41_DSPARK_K"]=="5"
++    cache=os.environ.get("AUDIT_CACHE","cache")
++    assert cache in {"cache","diag-cache"}
++    path=Path(os.environ["Q"])/cache/"decode"
++    pin=json.loads((path/"kernel.json").read_bytes())["sha256"]
++    pointer=json.loads((path/"kernel.json").read_bytes())
++    assert pin==pointer["sha256"] and len(pin)==64
++    manifest=path/pointer["manifest"]
++    assert hashlib.sha256(manifest.read_bytes()).hexdigest()==pin
++    torch.set_num_threads(1)
++    import wzc_online.buffers as bu
++    model=Path(os.environ["PD_MODEL"]).resolve()
++    assert Path(dk.__file__).resolve().parent == Path(os.environ["PD_DECODER"]).resolve()
++    assert Path(bu.__file__).resolve().is_relative_to(Path(os.environ["CPU_BASE"])/"overlay")
++    result=check(path,pin,None)
++    assert Path(sys.modules["decode_fwd_dspark"].__file__).resolve().parent==model
++    result["manifest"]=pointer
++    result["checked_runtime"]="CPU restore with real compiled metadata; no device launch or weights"
++    result["model_sha"]=hashlib.sha256((model/"decode_fwd_dspark.py").read_bytes()).hexdigest()
++    result["allow_reg_spill"]=cache=="diag-cache"
++    output="diag-restore.json" if result["allow_reg_spill"] else "restore.json"
++    (Path(os.environ["CPU_BASE"])/output).write_text(json.dumps(result,indent=2)+"\n")
++    print("PASS",pin)
+diff --git a/pressure.py b/pressure.py
+new file mode 100644
+--- /dev/null
++++ b/pressure.py
+@@ -0,0 +1,97 @@
++"""Isolated loopback run, no accelerator, no traffic outside localhost."""
++import asyncio,os,time,json,sys,hashlib,socket,signal,resource,collections,subprocess
++from pathlib import Path
++from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
++import backend
++from contextlib import closing
++assert os.environ['ASCEND_RT_VISIBLE_DEVICES']=='-1' and not os.getenv('TASK_DEVICE')
++assert not os.getenv('A5_RUN')
++os.environ.pop('OPENAI_API_KEY',None)
++os.environ.update(AX_D_PREFIX_TIE='1',AX_D_BALANCE='1',D_MAX_NUM_SEQS='16',AX_D_SOFT_PAGES='19600',TORCH_DEVICE_BACKEND_AUTOLOAD='0')
++host='127.0.0.1'
++async def main():
++    tag,soft,count,profile=sys.argv[1:]
++    soft,count=int(soft),int(count)
++    assert soft in (1024,65535,8192) and count<=1050 and tag.isalnum()
++    assert hashlib.sha256(Path('proxy_d_prefix.py').read_bytes()).hexdigest()=='a6d0a27203a7c42c271046a6238f7d9cb8e4167726ac0b2522b11d02371f238c'
++    assert resource.getrlimit(resource.RLIMIT_NOFILE)[0]>=8192
++    backend.stats=collections.Counter();backend.active=collections.Counter()
++    backend.ports=ports=[];backend.host=host;backend.delay=1.15
++    app=web.Application(client_max_size=2*1024**2)
++    app.router.add_post('/v1/chat/completions',backend.backend)
++    runner=web.AppRunner(app,access_log=None)
++    await runner.setup()
++    for _ in range(16):
++        site=web.TCPSite(runner,host,0,backlog=1024)
++        await site.start()
++        ports.append(site._server.sockets[0].getsockname()[1])
++    with closing(socket.socket()) as sock:
++        sock.bind((host,0));port=sock.getsockname()[1]
++    metrics=collections.Counter();problems=[];sample=[];seen=collections.Counter()
++    args=[sys.executable,'-B','-u','proxy_d_prefix.py','--host',host,'--port',str(port),'--prefiller-hosts',*([host]*8),'--prefiller-ports',*map(str,ports[:8]),'--decoder-hosts',*([host]*8),'--decoder-ports',*map(str,ports[8:])]
++    if profile in ('fixed','observe'):
++        args[3]=('candidate' if profile=='fixed' else 'observe')+'/proxy_d_prefix.py'
++        assert hashlib.sha256(Path(args[3]).read_bytes()).hexdigest()=={'fixed':'0fd2e87774b694ea29b52a1b15de45a148889e0c5e3bf81afbb72c0164d824ef','observe':'c62bf46b9dfa0f37594c8c1eb8b7976edee58427c2f9b40ad5020c385ad96ea1'}[profile]
++    def setup():
++        resource.setrlimit(resource.RLIMIT_NOFILE,(soft,resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
++    t0=time.monotonic()
++    out=Path(tag+'.log')
++    with out.open('xb') as f:
++        p=await asyncio.create_subprocess_exec(*args,stdout=f,stderr=subprocess.STDOUT,preexec_fn=setup,start_new_session=True)
++    fdpath=Path('/proc',str(p.pid),'fd')
++    async def sample_fd():
++        while p.returncode is None:
++            try:sample.append([round(time.monotonic()-t0,4),len(os.listdir(fdpath))])
++            except (FileNotFoundError,PermissionError,ProcessLookupError):break
++            await asyncio.sleep(.004)
++    monitor=asyncio.create_task(sample_fd())
++    url='http://'+host+':'+str(port)
++    try:
++        async with ClientSession(connector=TCPConnector(limit=0,keepalive_timeout=300),timeout=ClientTimeout(total=28),trust_env=False)as client:
++            for _ in range(120):
++                assert p.returncode is None
++                try:
++                    async with client.get(url+'/healthcheck') as q:
++                        if q.status==200:break
++                except Exception:pass
++                await asyncio.sleep(.08)
++            else:raise RuntimeError('proxy did not start')
++            effective=next(k.split()[3:5] for k in (fdpath.parent/'limits').read_text().splitlines() if 'Max open files' in k)
++            assert int(effective[0])==(max(8192,soft) if profile=='fixed' else soft),effective
++            uvloop='uvloop' in (fdpath.parent/'maps').read_text()
++            started=time.monotonic()
++            async def one(i):
++                await asyncio.sleep(max(0,started+(i-completed)*.00043-time.monotonic()))
++                data=dict(model='deepseek-v41',max_tokens=1,stream=True,temperature=1.0,ignore_eos=True,messages=[dict(role='user',content=str(i)+'a'*4096)])
++                try:
++                    async with client.post(url+'/v1/chat/completions',json=data) as r:
++                        body=await r.read()
++                        if r.status==200 and body.endswith(b'data: [DONE]\n\n') and b'"error"' not in body:metrics['ok']+=1
++                        else:metrics['bad'+str(r.status)]+=1
++                except Exception as e:
++                    name=type(e).__name__+':'+str(getattr(e,'errno',''))
++                    metrics[name]+=1
++                    if len(problems)<4:problems.append((round(time.monotonic()-t0,4),len(os.listdir(fdpath)),str(e)[:116]))
++            assert count==960 and profile=='fixed'
++            completed=0
++            for step,n in enumerate([409,960,960,960,960]):
++                started=time.monotonic()
++                await asyncio.gather(*(one(completed+i) for i in range(n)))
++                completed+=n
++                print('STAGE',step,n,dict(metrics),flush=True)
++                assert metrics=={'ok':completed}
++            count=completed
++    finally:
++        if p.returncode is None:
++            p.terminate()
++            try:await asyncio.wait_for(p.wait(),6)
++            except asyncio.TimeoutError:
++                p.kill();await p.wait()
++        await monitor
++        await runner.cleanup()
++    lines=out.read_text(errors='replace').splitlines()
++    summary=dict(tag=tag,soft=soft,effective=effective,count=count,peak=max(x[1] for x in sample),uvloop=uvloop,results=metrics,problems=problems,backends=backend.stats,exit=p.returncode,proxy_errors=[s[:165] for s in lines if 'failed for' in s or 'Too many open files' in s][:2])
++    Path(tag+'-samples.json').write_text(json.dumps(sample))
++    Path(tag+'.json').write_text(json.dumps(summary))
++    print(json.dumps(summary),flush=True)
++asyncio.run(main())
+diff --git a/run_tests.py b/run_tests.py
+new file mode 100644
+--- /dev/null
++++ b/run_tests.py
+@@ -0,0 +1,155 @@
++import os,sys,json
++from pathlib import Path
++sys.path.insert(0,os.environ['Q'])
++from cpu_restore import *
++from wzc_online.page_lease import *
++from wzc_online.transfer_four import FAMILIES,PrivateReset,_source_view,DirectInputs
++from wzc_online.worker_routes import TableUpload
++from wzc_online import buffers as bu
++from wzc_online.decode_budget import install
++from wzc_online.capture_budget import remaining
++torch.set_num_threads(1)
++specialize('native_w13')
++report={}
++def bad(fn):
++    try:fn()
++    except (ValueError,RuntimeError,MemoryError):return
++    raise AssertionError('missing rejection')
++def construct(path,slots,context,device='cpu'):
++    return BatchState(path,None,0,device,{},context,slots)
++def stat(state):
++    unique={}
++    for k,t in state.values.items():
++        if torch.is_tensor(t):
++            unique[t.untyped_storage()._cdata]=t.untyped_storage().nbytes()
++    return dict(allocated=sum(unique.values()),pools=sum(state.values[sp.name].nbytes for sp in state.plan.buffers),
++                lookup=len(state.values['native_c1a_lookup']),shapes={sp.name:list(state.values[sp.name].shape) for sp in state.plan.buffers})
++def req(i,k,length,extent,n=80):
++    return Request(str(i)+'-'+str(k),i,k,[7]*(length+1),(),n,computed=length,private={FIELD:extent})
++def src_for(state,n):
++    ids=tuple(range(1,(n+127)//128+1))
++    window=torch.zeros((35,128,1,544),dtype=torch.uint8)
++    window[...,512:].view(torch.bfloat16).fill_(1)
++    window[...,:512].fill_(11)
++    src={(name,j):(window,ids) for name,l in [('window',40),('draft',3)] for j in range(l)}
++    for layer in (2,8,14):
++        src['state_cache_pool',layer]=(torch.ones(2,16,1,1024),[1])
++    for layer,raw in zip(LAYERS,state.routes.raw):
++        rows=64 if layer!=20 else 128
++        for family,start,w in zip(FAMILIES,(0,320,384),(320,64,4)):
++            view=raw[:,start*rows:(start+w)*rows].view(len(raw),rows,1,w)
++            src[family,layer]=view,ids
++    return src
++def view(s,name,j):
++    return _source_view(s.values[name],s.plan.source_shapes(name),j).view(torch.uint8)
++def publish(s,r,src):
++    assert s.initialize(None,r,7,False,sources=src)==0
++    r.ready=True
++def check_rows(state,rows):
++    state.bind(rows)
++    state.verify()
++    for i,r in enumerate(rows):
++        a,n=state.routes.leases[r.key]
++        full=r.computed//128
++        for family in ('c1a','c2a'):
++            t=state.values['target_'+family+'_table'][i]
++            assert t[:n].tolist()==list(range(a,a+n)) and (t[n:]==-1).all()
++        for j in range(n):
++            want=j+1 if j<full else 0
++            for l in LAYERS:
++                assert state.values['native_history_'+str(l)][i,(a+j)%32].item()==want
++            assert state.values['native_c1a_lookup'][a+j].item()==want
++def exercise(path):
++    s=construct(path,16,4096)
++    ref=construct(path,8,4096)
++    worker=pools('cpu',41)
++    for st in (s,ref):st.routes.attach(worker,st.ptrs)
++    for v in s.routes.raw:v.zero_()
++    for l in LAYERS:
++        for name in FAMILIES:
++            t=src_for(s,255)[name,l][0]
++            if name==FAMILIES[0]:t[...,:256].fill_(l)
++            else:t.fill_(l+1)
++    for name in FAMILIES:s.values[name].view(torch.uint8).fill_(227)
++    lengths=[1,2,63,64,127,128,129,255,256,257,383,384,385,1023,2047,3967,4090]
++    for gen,length in enumerate(lengths,1):
++        base=31 if gen%2 else 95
++        size=demand(length+1,min(80,4095-length),4096)
++        r=req(0,gen,length,(base,size),min(80,4095-length))
++        src=src_for(s,length)
++        for state in (s,ref):publish(state,r,src);r.ready=False
++        r.ready=True
++        check_rows(s,[r])
++        for j in range(4):
++            for name in FAMILIES:
++                start=length//128 if name==FAMILIES[0] else 0
++                v=view(s,name,j)
++                assert torch.equal(v[base+start:base+size],view(ref,name,j)[start:size]),(name,j,length)
++                assert (v[base-1]==227).all() and (v[base+size]==227).all()
++        for name in ('draft_window_cache','window_cache_pool','state_cache_pool'):
++            assert torch.equal(s.values[name][:1],ref.values[name][:1])
++        ticket=s.routes.reserve(1,s.routes.generation)
++        bad(lambda:s.routes.retire(r.key))
++        ticket.confirm()
++        for state in (s,ref):state.routes.retire(r.key)
++    rows=[]
++    for i in range(16):
++        r=req(i,50,257,(31+i*5,5))
++        publish(s,r,src_for(s,257));rows.append(r)
++    check_rows(s,rows[::-1])
++    check_rows(s,rows[3:]+rows[:3])
++    old=rows[0]
++    s.routes.retire(old.key)
++    bad(lambda:publish(s,req(0,51,257,(37,5)),src_for(s,257)))
++    s.routes.setup_shadow(None)
++    check_rows(s,rows[1:])
++    ticket=s.routes.reserve(15,s.routes.generation)
++    new=req(0,51,257,(127,5))
++    fresh=src_for(s,257)
++    inp=DirectInputs(fresh,s.layers,new.key,257)
++    shadow=s.routes.prepare_shadow([new]+rows[1:],{new.key:inp}, NS(query=lambda:False))
++    assert shadow
++    ticket.confirm()
++    publish(s,new,fresh)
++    check_rows(s,[new]+rows[1:])
++    assert not s.routes.shadow
++    reset=PrivateReset(s.values,s.plan,new.key,257,4096,0,(127,5))
++    reset.ready=True
++    bad(lambda: reset.consume(s.values,s.plan,new.key,257,4096,0,(126,5)))
++    reset.consume(s.values,s.plan,new.key,257,4096,0,(127,5))
++    for r in rows[1:]+[new]:s.routes.retire(r.key)
++    check_rows(s,[])
++    assert not s.routes.leases
++    report['cpu']=dict(boundary_lengths=lengths,canary=True,byte_equal=True,live=16,reorder=True,shadow_bytes=shadow.nbytes,leases_drained=True)
++def scheduler():
++    m=1048576
++    table=NS(block_size=128,req_to_blocks={})
++    calls=[]
++    def alloc(req,*a,**kw):
++        calls.append((req.request_id,kw))
++        if req.request_id=='fail':return None
++        table.req_to_blocks[req.request_id]=[1]
++        return ()
++    s=NS(max_num_running_reqs=16,kv_cache_manager=NS(coordinator=NS(single_type_managers=[table]),max_model_len=m,allocate_slots=alloc,block_pool=NS(get_num_free_blocks=lambda:19910)),requests={})
++    install(s,NS(event=lambda *a,**kw:None))
++    def admit(k,n):
++        r=NS(request_id=k,max_tokens=m-n if n==m-1 else 1,num_prompt_tokens=n,is_finished=lambda:False)
++        s.requests[k]=r
++        return s.kv_cache_manager.allocate_slots(r,delay_cache_blocks=True,num_external_computed_tokens=n-1)
++    assert admit('fail',1) is None and not s._ax_pool.held
++    for i in range(6):assert admit(i,m-1)==()
++    assert admit(7,m-1) is None
++    assert s.kv_cache_manager.allocate_slots(s.requests[2])==()
++    del table.req_to_blocks[1]
++    assert admit(7,m-1)==() and s._ax_pool.held[7]==(8192,8192)
++    table.req_to_blocks.clear()
++    for i in range(17):assert admit(i,855973 if i==1 else 50271)==()
++    report['scheduler']=dict(pressure_deferred=True,native_rollback=True,reuse=True,active_and_standby=len(s._ax_pool.held))
++with geometry() as path:
++    report['memory']=stat(construct(path,16,1048576,'meta'))
++    assert report['memory']['lookup']==49153
++    scheduler()
++    exercise(path)
++assert 'torch_npu' not in sys.modules
++print(json.dumps(report))
++Path(os.environ['Q'],'test.json').write_text(json.dumps(report,indent=2))

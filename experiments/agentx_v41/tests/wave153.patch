@@ -1,0 +1,80 @@
+diff --git a/test_markov_cpu.py b/test_markov_cpu.py
+new file mode 100644
+--- /dev/null
++++ b/test_markov_cpu.py
+@@ -0,0 +1,75 @@
++"""CPU only. Run the installed Ascend eager function on synthetic tensors."""
++from pathlib import Path
++from types import ModuleType, SimpleNamespace as NS
++from unittest.mock import patch
++import ast, os, sys, threading, time, json
++assert not os.getenv('TASK_DEVICE') and os.environ['ASCEND_RT_VISIBLE_DEVICES']=='-1'
++import torch
++torch.set_num_threads(1)
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++job=Path(os.environ['job'])
++plugin=Path(os.environ['U'])/'reverse/plugin/vllm_ascend'
++def load(p,names,env):
++    t=ast.parse(p.read_bytes())
++    t.body=[x for x in t.body if getattr(x,'name',None) in names]
++    assert len(t.body)==len(names)
++    exec(compile(t,str(p),'exec'),env)
++sampling=ModuleType('vllm_ascend.sample.autofuse_sampling')
++sampling.__file__=str(plugin/'sample/autofuse_sampling.py')
++proposer=ModuleType('vllm_ascend.spec_decode.llm_base_proposer')
++proposer.__file__=str(plugin/'spec_decode/llm_base_proposer.py')
++events=[];standard=[]
++def track(name,eager,compiled,*args):
++    standard.append((args[0].shape[0],args[1]))
++    return eager(*args)
++sampling.__dict__.update(torch=torch,Callable=__import__('typing').Callable,_dispatcher=NS(call=track),_markov_greedy_step_compiled=object())
++load(Path(sampling.__file__),['markov_greedy_step','_markov_greedy_step_impl'],sampling.__dict__)
++proposer.markov_greedy_step=sampling.markov_greedy_step
++env=dict(time=time,audit=lambda e,**kw:events.append((e,kw)))
++load(job/'worker_local.py',['_run_prefix_dummy','_dummy_markov_backend'],env)
++with patch.dict(sys.modules,{'vllm_ascend.sample':NS(autofuse_sampling=sampling),'vllm_ascend.spec_decode':NS(llm_base_proposer=proposer)}):
++    backend=env['_dummy_markov_backend']()
++worker=NS(_dummy_backend=backend,online=NS(rank=5),_wave_id=153)
++run=env['_run_prefix_dummy']
++torch.manual_seed(42)
++trials=0
++with torch.inference_mode():
++    for n in (1,2,16):
++        for dtype in (torch.float32,torch.bfloat16):
++            for tie in (False,True):
++                V=129280
++                logits=torch.randn((n,5,V),dtype=dtype)
++                bias=torch.randn((1,V),dtype=dtype)
++                if tie:logits.zero_();bias.zero_()
++                ids=torch.zeros(n,6,dtype=torch.long)
++                expected=ids.clone()
++                def embed(q):return q.unsqueeze(-1).remainder(7).to(dtype)
++                def project(x):return x*bias
++                ids[:,0]=expected[:,0]=torch.arange(n)+1
++                for i in range(5):
++                    expected[:,i+1]=(logits[:,i]+project(embed(expected[:,i]))).argmax(-1)
++                standard.clear()
++                def draft(w):
++                    for i in range(5):
++                        ids[:,i+1].copy_(proposer.markov_greedy_step(logits,i,ids,embed,project))
++                run(worker,draft)
++                assert len(standard)==(0 if n==1 else 5)
++                assert torch.equal(ids,expected)
++                assert proposer.markov_greedy_step is sampling.markov_greedy_step
++                standard.clear();draft(worker)
++                assert len(standard)==5 and torch.equal(ids,expected)
++                trials+=n*5
++    assert events[-1][1]['eager_steps']==5
++    standard.clear()
++    def fail(w):
++        def on_other_thread():
++            proposer.markov_greedy_step(logits[:1],0,ids[:1],embed,project)
++        t=threading.Thread(target=on_other_thread);t.start();t.join(timeout=10)
++        assert not t.is_alive() and standard==[(1,0)]
++        raise LookupError('controlled')
++    try:run(worker,fail)
++    except LookupError:pass
++    else:raise AssertionError
++    assert proposer.markov_greedy_step is sampling.markov_greedy_step
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++print(json.dumps(dict(markov_cpu_steps=trials,other_thread=True,restore=True,events=events,npu_initialized=False)))

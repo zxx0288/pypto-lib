@@ -1,0 +1,724 @@
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/buffers.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/buffers.py
+@@ -18,6 +18,7 @@
+
+ from .binding import producers
+ from .packed_prefix import FIELD, PackedHistory
++from .row_preview import apply_rows, bind_routes
+ from .protocol import CAPACITY, VOCAB, WIDTH
+ from .transfer_four import transfer
+ from .worker_routes import NativeRoutes, original_inputs
+@@ -292,7 +293,7 @@
+             self._binding = None
+             self._upload_tables(binding, previous)
+             self._binding = binding
+-        changed = self.routes.bind(owners) or changed
++        changed = bind_routes(self, owners) or changed
+         self.values["accepted_counts"].zero_()
+         self.size(len(rows))
+         return changed
+@@ -350,7 +351,7 @@
+         return dirty, slice(None) if previous is None else slice(first, last + 1)
+
+     def _upload_tables(self, binding, previous):
+-        dirty, span = self._update_rows(binding, previous)
++        dirty, span = apply_rows(self, binding, previous)
+         for name, table in self._tables.items():
+             if name not in dirty or name not in self.values:
+                 continue
+diff --git a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py
+new file mode 100644
+--- /dev/null
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/row_preview.py
+@@ -0,0 +1,162 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Private CPU row preparation. Only the ordinary post-drain bind can publish it."""
++import os
++from copy import copy
++from dataclasses import dataclass, replace
++from time import perf_counter_ns
++
++import numpy as np
++
++from .protocol import WIDTH, _Origin
++
++ENABLED = os.getenv("PD_ROW_PREVIEW") == "1"
++
++
++@dataclass
++class RowPreview:
++    previous: tuple
++    binding: tuple
++    tables: dict
++    dirty: set
++    span: slice
++    joining: bool
++    history: dict
++    elapsed_us: int = 0
++    live_at_end: bool = False
++    used: bool = False
++
++    def stats(self):
++        return dict(row_preview_us=self.elapsed_us, row_preview_hit=self.used,
++                    row_preview_join=self.joining, row_preview_live=self.live_at_end,
++                    row_preview_history=len(self.history))
++
++
++def _predict(ledger, batch, issued):
++    """Predict only slot, generation and sampling. A short row might survive."""
++    live = ledger.live
++    finished = batch.finished_req_ids
++    if not finished.issubset(live):
++        return None
++    active = {key for key, _ in issued}
++    keys = {}
++    used = set()
++    for rid, req in live.items():
++        if rid in finished:
++            continue
++        used.add(req.slot)
++        if not req.bound:
++            return None
++        # Never consider a predicted exit a free slot. The scheduler owns retirement.
++        if req.remaining <= 0 or (req.key in active and req.remaining <= WIDTH):
++            keys[rid] = None
++        else:
++            keys[rid] = req.replay_key
++    free = (i for i in range(len(ledger.epochs)) if i not in used)
++    for row in batch.scheduled_new_reqs:
++        slot = next(free, None)
++        if slot is None or row.req_id in live or row.req_id in keys:
++            return None
++        policy = _Origin.from_request(row.req_id, row.prompt_token_ids, row.sampling_params)
++        sample = (policy.temperature, policy.top_p, policy.seed) if policy.temperature else None
++        keys[row.req_id] = ((row.req_id, slot, ledger.epochs[slot] + 1), sample)
++    if not batch.num_scheduled_tokens.keys() <= keys.keys():
++        return None
++    return tuple(keys[rid] for rid in batch.num_scheduled_tokens if keys[rid] is not None)
++
++
++def _history(routes, binding):
++    """Pack surviving page IDs before drain. Never borrow the active upload mirror."""
++    planner = routes.planner
++    if planner is None or getattr(routes, "shadow", None) is not None:
++        return {}
++    packed = {}
++    for row, (owner, _) in enumerate(binding):
++        slot = planner._slots[owner[1]]
++        if slot.owner != owner or planner._rows[row] is slot:
++            continue
++        for pages, live in zip(slot.padded, slot.history, strict=True):
++            if live:
++                values = np.fromiter(pages, dtype=np.int32, count=len(live))
++                values.flags.writeable = False
++                packed[id(pages)] = (pages, values)
++    return packed
++
++
++def stage_rows(state, binding, joining):
++    """Reuse the original table builder with detached writes and immutable page templates."""
++    previous = state._binding
++    if not previous or not binding or binding == previous:
++        return None
++    # Pure appends already have a prepared KV bank. They do not move any survivor.
++    if joining and len(binding) > len(previous) and binding[:len(previous)] == previous:
++        return None
++    if len(binding) > len(state.owners) or state._upload_failed:
++        return None
++    shadow = copy(state)
++    shadow._tables = {k: t.clone() for k, t in state._tables.items() if k not in ("slot_ids", "generations")}
++    step = state._step_state
++    shadow._step_state = replace(step, slot_ids=step.slot_ids.clone(), generations=step.generations.clone())
++    for name in ("slot_ids", "generations"):
++        shadow._tables[name] = getattr(shadow._step_state, name)[state.rank]
++    dirty, span = shadow._update_rows(binding, previous)
++    return RowPreview(previous, binding, shadow._tables, dirty, span, joining, _history(state.routes, binding))
++
++
++def prepare_rows(worker, batch, joined):
++    flight = worker._flight
++    if (flight is None or flight.done() or batch.preempted_req_ids or batch.scheduled_encoder_inputs
++            or batch.scheduled_cached_reqs.resumed_req_ids or getattr(batch, "kv_cache_block_copies", None)
++            or getattr(batch, "new_block_ids_to_zero", None) or getattr(batch, "has_structured_output_requests", False)):
++        return None
++    event = getattr(worker, "_settle_event", None)
++    if event is not None and event.query():
++        return None
++    start = perf_counter_ns()
++    if joined is not None:
++        binding = tuple(row.replay_key for row in joined)
++    else:
++        with worker._lock:
++            binding = _predict(worker.ledger, batch, worker._issued_keys)
++    if flight.done():
++        return None
++    state = worker.online.request
++    preview = stage_rows(state, binding, bool(batch.scheduled_new_reqs))
++    if preview is not None:
++        preview.elapsed_us = (perf_counter_ns() - start) // 1000
++        preview.live_at_end = not flight.done()
++        state._row_preview = preview
++    return preview
++
++
++def apply_rows(state, binding, previous):
++    """Consume once after normal owner checks and require_drained, before the original upload."""
++    preview = getattr(state, "_row_preview", None)
++    if preview is None:
++        return state._update_rows(binding, previous)
++    if previous is not preview.previous or binding != preview.binding:
++        state._row_preview = None
++        return state._update_rows(binding, previous)
++    for name in preview.dirty:
++        state._tables[name].copy_(preview.tables[name])
++    preview.used = True
++    return preview.dirty, preview.span
++
++
++def bind_routes(state, owners):
++    preview = getattr(state, "_row_preview", None)
++    state._row_preview = None
++    if preview is None or not preview.used or not preview.history:
++        return state.routes.bind(owners)
++    upload = state.routes.upload
++    upload.row_history = preview.history
++    try:
++        return state.routes.bind(owners)
++    finally:
++        upload.row_history = None
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker.py
+@@ -21,6 +21,8 @@
+ from vllm.v1.outputs import AsyncModelRunnerOutput
+
+ from ..base_worker import BaseWorker, audit, tag
++from . import early_issue
++from .row_preview import ENABLED as _PREVIEW_ROWS, prepare_rows
+ from .protocol import WIDTH, Ledger, merge_output, verify_receipt
+
+ _EMPTY_POLL = os.getenv("PD_EMPTY_POLL") == "1"
+@@ -71,6 +73,8 @@
+     online = None
+     pending = None
+     _flight = None
++    _issued_ticket = None
++    _result_ledger = None
+     _pool = None
+     _result_group = None
+     _copy_stream = None
+@@ -163,6 +167,7 @@
+         if self._flight is not None:
+             self._flight.result()
+             self._flight = None
++            self._issued_ticket = self._result_ledger = None
+
+     def _check_flight(self):
+         # Propagate a known failure inside a rank vote without stalling a live replay.
+@@ -216,7 +221,7 @@
+             raise RuntimeError("Unexpected native samples on D")
+         return out
+
+-    def _bind_rows(self, rows):
++    def _bind_rows(self, rows, *, ordered=False):
+         # The stream orders all copies before replay. Publish to the local
+         # binding only. Any upload or peer error quarantines the entire route
+         # set before issue, so failed ownership is never reused.
+@@ -239,7 +244,10 @@
+         finally:
+             stream, self._copy_stream = self._copy_stream, None
+             if stream is not None:
+-                self.online.request.wait_upload(stream)
++                if ordered:
++                    early_issue.protect_upload(self, stream)
++                else:
++                    self.online.request.wait_upload(stream)
+
+     def _note_gate(self, n, blocker, defer):
+         bucket = f"{n}/{blocker or ('defer' if defer else 'peer')}"
+@@ -254,12 +262,12 @@
+             )
+             self._gate_counts.clear()
+
+-    def _plan(self, batch):
++    def _plan(self, batch, *, ordered=False):
+         """Retire exactly the generations removed by the native scheduler."""
+         self.online.request.routes.check_writes(batch)
+         if not (batch.finished_req_ids or batch.preempted_req_ids):
+             return self.ledger.plan(batch)
+-        if self._flight is not None:
++        if self._flight is not None and not ordered:
+             raise RuntimeError("Cannot retire a slot with an outstanding decode")
+         self.online.request.routes.require_drained()
+         retiring = batch.finished_req_ids | (batch.preempted_req_ids or set())
+@@ -307,14 +315,33 @@
+                     )
+                     if keys != self._issued_keys:
+                         blocker = "binding_changed"
+-            if blocker is not None:
++            if early_issue.ENABLED and (blocker is not None or self._flight is None):
++                early_issue.reuse_upload(self)
++            preview = None
++            if _PREVIEW_ROWS and blocker is not None and batch is not None and self.online.capture:
++                try:
++                    preview = prepare_rows(self, batch, None)
++                except BaseException:
++                    self._drain()
++                    raise
++            early = None
++            if early_issue.ENABLED and blocker is not None and batch is not None:
++                try:
++                    with self._lock:
++                        early = early_issue.allow_issue(self, batch)
++                except BaseException:
++                    self._drain()
++                    raise
++            if early == "exit":
++                blocker = None
++            if early is None and blocker is not None:
+                 self._drain()
+             rows, out, order = [], None, None
+             with self._lock:
+                 if batch is not None:
+                     if blocker in ("finished", "binding_changed") and self.online.capture:
+                         blocker = self.ledger.pipeline_blocker(batch, terminal=True, drained=True)
+-                    poll, rows = self._plan(batch)
++                    poll, rows = self._plan(batch, ordered=early is not None)
+                     order = list(batch.num_scheduled_tokens)
+                 blocker = blocker or (
+                     "not_captured"
+@@ -344,7 +371,7 @@
+                 out = self._poll(poll)
+             self._check_flight()
+             polled = time.perf_counter_ns()
+-            bound = self._bind_rows(rows)
++            bound = self._bind_rows(rows, ordered=early == "join")
+             bound_ns = time.perf_counter_ns()
+             self._wave_id += 1
+             wave = self._wave_id
+@@ -364,7 +391,7 @@
+         with rank_local_stage(self.group, "enqueue K5 and readback", status=self._status):
+             ticket = self.online.issue(bound)
+         if _WINDOW_TIMES and (
+-            first or blocker or wave % 256 == 0 or (rows and not overlap and voted - started > 4_000_000)
++            early or preview or first or blocker or wave % 256 == 0 or (rows and not overlap and voted - started > 4_000_000)
+         ):
+             audit(
+                 "wave_timing",
+@@ -381,6 +408,9 @@
+                 vote_us=(voted - bound_ns) // 1000,
+                 issue_us=(time.perf_counter_ns() - voted) // 1000,
+                 overlap=overlap,
++                early_issue=early,
++                early_before_result=early is not None and overlap,
++                **(preview.stats() if preview is not None else {}),
+             )
+         answers = {}
+         if first:
+@@ -405,6 +435,9 @@
+                     if not req.bound:
+                         self.ledger.mark_first_queued(req)
+             self._issued_keys = tuple(req.replay_key for req in rows)
++            if early_issue.ENABLED:
++                self._issued_ticket = ticket
++                self._result_ledger = self.ledger
+             self._flight = self._pool.submit(
+                 self._complete, ticket, tuple(rows), answers, order, out, wave, True, overlap
+             )
+@@ -423,6 +456,8 @@
+     def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap):
+         from dspark_kernel import rank_local_stage
+
++        # A successor can retire inactive rows in its own ledger while this output is merged.
++        result_ledger = self._result_ledger if deferred and self._result_ledger is not None else self.ledger
+         merged = None
+         with rank_local_stage(
+             self._result_group, "validate K5 output before delivery", status=self._result_status
+@@ -430,11 +465,11 @@
+             results = ticket.collect() if ticket is not None else []
+             with self._lock:
+                 for req, (count, ids) in zip(rows, results, strict=True):
+-                    tokens = self.ledger.preview(req, count, ids)
++                    tokens = result_ledger.preview(req, count, ids)
+                     answers[req.rid] = tokens
+                 if order is not None:
+                     for rid in order:
+-                        if rid not in answers and self.ledger.live[rid].remaining:
++                        if rid not in answers and result_ledger.live[rid].remaining:
+                             raise RuntimeError("Missing request result")
+             for req, (count, _) in zip(rows, results, strict=True):
+                 audit(
+@@ -455,7 +490,7 @@
+         # rows and peer completions have validated successfully.
+         with self._lock:
+             for req in rows:
+-                self.ledger.commit(req, answers[req.rid])
++                result_ledger.commit(req, answers[req.rid])
+         return merged
+
+     def _empty_poll_safe(self, batch):
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker_routes.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/worker_routes.py
+@@ -114,7 +114,12 @@
+             if not 0 <= n <= width or len(padded[row]) != width:
+                 raise ValueError("Invalid native history row")
+             if n:
+-                mirror[row, :n] = padded[row][:n]
++                history = getattr(self, "row_history", None)
++                entry = history.get(id(padded[row])) if history else None
++                if entry is not None and entry[0] is padded[row] and len(entry[1]) == n:
++                    mirror[row, :n] = entry[1]
++                else:
++                    mirror[row, :n] = padded[row][:n]
+             if n != width:
+                 mirror[row, n:].fill(0)
+         self.pending = True
+@@ -195,6 +200,7 @@
+         self.context = context
+         self.lock = Lock()
+         self.reads = set()
++        self.ordered_read = None
+         self.pending = {}
+         self.protected = {}
+         self.live = {}
+@@ -308,6 +314,9 @@
+         copies = getattr(batch, "kv_cache_block_copies", None)
+         if not zeros and not copies:
+             return
++        with self.lock:
++            if self.ordered_read is not None:
++                raise RuntimeError("Native writes during an ordered transition")
+         writes = set(zeros or ())
+         writes.update(item.dst_block_id for item in copies or ())
+         removed = batch.finished_req_ids | (batch.preempted_req_ids or set())
+@@ -318,6 +327,32 @@
+     def publish(self, key):
+         self._check()
+         self.live[key] = self.pending.pop(key)
++
++    def order_successor(self, issued, ticket, stream, joining):
++        """Transfer the reader to a single stream-ordered lease, never to the free list."""
++        with self.lock:
++            self._check()
++            if (self.active != issued or self.pending or self.ordered_read is not None
++                    or any(k not in self.live for k in issued)
++                    or (not joining and (getattr(self, "private_writer", None)
++                                         or getattr(self, "shadow", None) is not None))):
++                return False
++            if not self.reads:
++                # Local DMA finished while planning. Peer validation can still be in flight.
++                return True
++            if len(self.reads) != 1:
++                return False
++            read, = self.reads
++            if (read is not ticket.read or read.generation != self.generation or read.owners != issued
++                    or read.tracker is not self):
++                return False
++            if joining and self.upload.stream is not None:
++                # This exact readback event was recorded on the graph stream after both D2H copies.
++                # All publication and subsequent graph writes are on that same stream.
++                stream.wait_event(ticket.done)
++            self.ordered_read = read
++            self.reads.remove(read)
++            return True
+
+     def require_drained(self):
+         with self.lock:
+@@ -396,6 +431,9 @@
+
+     def confirm(self, ticket):
+         with self.lock:
++            if ticket is self.ordered_read and ticket is not None:
++                self.ordered_read = None
++                return
+             if ticket not in self.reads:
+                 raise RuntimeError("Stale completion event")
+             self.reads.remove(ticket)
+@@ -410,6 +448,7 @@
+         synchronize()
+         with self.lock:
+             self.reads.clear()
++            self.ordered_read = None
+             self.pending.clear()
+             self.protected.clear()
+             self.live.clear()
+diff --git a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/early_issue.py b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/early_issue.py
+new file mode 100644
+--- /dev/null
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/v41_pd/decode/early_issue.py
+@@ -0,0 +1,134 @@
++# Copyright (c) PyPTO Contributors.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++# -----------------------------------------------------------------------------------------------------------
++"""Admit at most one successor. Keep the previous read and delivery alive until confirmed."""
++import os
++from copy import copy
++
++import torch
++
++ENABLED = os.getenv("PD_EARLY_ISSUE") == "1"
++
++
++def _survivors(ledger, batch, issued, arriving):
++    """Validate the cached portion with the ordinary K5 and stop-policy checks."""
++    keys = tuple(k for k, _ in issued)
++    peers = {k[0] for k in keys}
++    if not keys or len(peers) != len(keys) or not peers <= ledger.live.keys():
++        return None
++    if any(not ledger.live[k[0]].ready or ledger.live[k[0]].replay_key != entry
++           for k, entry in zip(keys, issued, strict=True)):
++        return None
++    inactive = ledger.live.keys() - peers
++    if not batch.finished_req_ids <= inactive or any(
++        not ledger.live[rid].ready or ledger.live[rid].remaining != 0
++        or ledger.epochs[ledger.live[rid].slot] != ledger.live[rid].generation for rid in inactive
++    ):
++        return None
++    if not arriving and not inactive:
++        return None
++    if arriving & (ledger.live.keys() | ledger.origins.keys()):
++        return None
++    if len(peers) + len(arriving) > len(ledger.epochs) or len(arriving) != len(batch.scheduled_new_reqs):
++        return None
++    if set(batch.num_scheduled_tokens) != peers | arriving:
++        return None
++    if tuple(r for r in batch.num_scheduled_tokens if r in peers) != tuple(k[0] for k in keys):
++        return None
++    if batch.total_num_scheduled_tokens != sum(batch.num_scheduled_tokens.values()):
++        return None
++    if not batch.scheduled_spec_decode_tokens.keys() <= batch.num_scheduled_tokens.keys():
++        return None
++    if batch.preempted_req_ids or getattr(batch, "kv_cache_block_copies", None):
++        return None
++    check = copy(batch)
++    check.finished_req_ids = set()
++    check.scheduled_new_reqs = []
++    check.num_scheduled_tokens = {k: v for k, v in batch.num_scheduled_tokens.items() if k in peers}
++    check.total_num_scheduled_tokens = sum(check.num_scheduled_tokens.values())
++    check.scheduled_spec_decode_tokens = {
++        k: v for k, v in batch.scheduled_spec_decode_tokens.items() if k in peers
++    }
++    packet = getattr(batch, "private_circle_metadata", None)
++    if packet:
++        if not packet.keys() <= peers | arriving:
++            return None
++        check.private_circle_metadata = {k: v for k, v in packet.items() if k in peers}
++    view = copy(ledger)
++    view.live = {rid: ledger.live[rid] for rid in peers}
++    if view.pipeline_blocker(check, terminal=True) is not None:
++        return None
++    return keys
++
++
++def allow_issue(worker, batch, join=None, *, require_join=False):
++    """Called under the ledger lock. Neither infer a final acceptance count nor guess an EOS."""
++    if (batch is None or not worker.online.capture or worker._pool is None or worker._flight is None
++            or worker._flight.done() or not worker._issued_keys or worker.pending is not None):
++        return None
++    ticket = getattr(worker, "_issued_ticket", None)
++    if ticket is None or getattr(ticket, "done", None) is None:
++        return None
++    arrivals = {req.req_id for req in batch.scheduled_new_reqs}
++    if arrivals and require_join:
++        # Direct import has independently checked the sources and reserved disjoint private slots.
++        if (join is None or not join.arrivals or len(join.arrivals) != len(arrivals)
++                or any(req.key not in join.inputs or join.inputs[req.key].imported is None
++                       for req in join.arrivals)):
++            return None
++    ledger = worker.ledger
++    keys = _survivors(ledger, batch, worker._issued_keys, arrivals)
++    if keys is None:
++        return None
++    state = worker.online.request
++    if (state._binding != worker._issued_keys or state._upload_failed
++            or any(state.owners[req.slot] != req.key for req in ledger.live.values())):
++        return None
++    routes = state.routes
++    stream = worker.online.stream
++    if stream != torch.npu.current_stream() or routes.upload.stream not in (None, stream):
++        return None
++    if join is not None and tuple(q.replay_key for q in join.rows if q.bound) != worker._issued_keys:
++        return None
++    if not routes.order_successor(keys, ticket, stream, bool(arrivals)):
++        return None
++    # Keep the old dictionary and epochs for validation of every previous output, including
++    # empty placeholders. Ready survivors share their counters, which only commit under _lock.
++    nxt = copy(ledger)
++    nxt.live = ledger.live.copy()
++    nxt.epochs = list(ledger.epochs)
++    nxt.origins = ledger.origins.copy()
++    worker.ledger = nxt
++    return "join" if arrivals else "exit"
++
++
++def protect_upload(worker, stream):
++    """Record a fence for the pinned mirrors. The graph itself follows these writes in order."""
++    routes = worker.online.request.routes
++    upload = routes.upload
++    if upload.stream is None:
++        worker.online.request.wait_upload(stream)
++        return
++    upload.check_stream()
++    if stream != upload.stream or getattr(worker, "_upload_fence", None) is not None:
++        raise RuntimeError("Unexpected upload stream or busy host staging")
++    fence = torch.npu.Event()
++    fence.record(stream)
++    worker._upload_fence = fence
++    upload.pending = False
++    if getattr(routes, "back", None) is not None:
++        routes.back.pending = False
++
++
++def reuse_upload(worker):
++    """Only a change in layout can reuse a pinned mirror; stable steps need no host wait."""
++    fence = getattr(worker, "_upload_fence", None)
++    if fence is not None:
++        if not fence.query():
++            fence.synchronize()
++        worker._upload_fence = None
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/test_pd6.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/test_pd6.py
+@@ -426,3 +426,47 @@
+     req.ready = False
+     with pytest.raises(RuntimeError, match="First position"):
+         ledger.preview(req, 2, [1, 2])
++
++
++def test_preview_does_not_recycle_a_predicted_exit():
++    from v41_pd.decode.row_preview import _predict
++
++    a = protocol.Request("a", 0, 1, [8], (), 3, ready=True)
++    b = protocol.Request("b", 1, 1, [7], (), 24, ready=True)
++    ledger = protocol.Ledger(4096)
++    ledger.live.update(a=a, b=b)
++    ledger.epochs[:2] = [1, 1]
++    incoming = SimpleNamespace(
++        req_id="c", prompt_token_ids=[2],
++        sampling_params=SimpleNamespace(temperature=1.0, top_p=0.8, seed=32, max_tokens=50),
++    )
++    batch = SimpleNamespace(
++        finished_req_ids=set(), scheduled_new_reqs=[incoming], num_scheduled_tokens={"b": 6, "c": 1}
++    )
++    issued = (a.replay_key, b.replay_key)
++    assert _predict(ledger, batch, issued) == (b.replay_key, (("c", 2, 1), (1.0, 0.8, 32)))
++    batch.finished_req_ids.add("a")
++    assert _predict(ledger, batch, issued) == (b.replay_key, (("c", 0, 2), (1.0, 0.8, 32)))
++    assert ledger.epochs[:3] == [1, 1, 0] and a.remaining == 3 and set(ledger.live) == {"a", "b"}
++
++
++@pytest.mark.parametrize("mismatch", ["order", "seed", "epoch", "survivor", "previous"])
++def test_row_preview_discards_unconfirmed_rows(mismatch):
++    from v41_pd.decode.row_preview import apply_rows
++
++    previous = ((("a", 0, 1), None), (("b", 1, 1), None))
++    b = previous[1]
++    c = (("c", 0, 2), (1.0, 0.8, 32))
++    preview = SimpleNamespace(previous=previous, binding=(b, c), used=False)
++    state = SimpleNamespace(_row_preview=preview, _update_rows=lambda rows, old: "original")
++    actual = {
++        "order": (c, b),
++        "seed": (b, (c[0], (1.0, 0.8, 33))),
++        "epoch": (b, (("c", 0, 3), c[1])),
++        "survivor": previous,
++        "previous": (b, c),
++    }[mismatch]
++    if mismatch == "previous":
++        previous = tuple(list(previous))
++    assert apply_rows(state, actual, previous) == "original"
++    assert state._row_preview is None and not preview.used
+--- a/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/poll_cases.py
++++ b/.github/scripts/deepseek-v4-flash-pd6-vllm-kernel/validation/poll_cases.py
+@@ -17,6 +17,82 @@
+
+
+ class Empty(ft.Cases):
++    def _retired_transition(self, join, fail=False):
++        """Hold the older K5 result until the next graph is actually submitted."""
++        import torch
++
++        self.enterContext(patch.object(wk.early_issue, "ENABLED", True))
++        self.enterContext(patch.object(wk, "_PREVIEW_ROWS", True))
++        w = self.enable()
++        a, b = self.c.new("spent", 127, limit=1), self.c.new("live", 129, limit=40)
++        for row in (a, b):
++            row.sampling_params.ignore_eos = True
++        self.assertEqual(self.wave([a, b]), [[42], [42]])
++        w._drain()
++        previous = w.ledger
++        survivor = previous.live["live"]
++        assert not previous.live["spent"].remaining
++        release, waiting = Event(), Event()
++
++        def hold():
++            waiting.set()
++            if not release.wait(4):
++                raise AssertionError("successor waited for the prior result")
++            if fail:
++                raise ValueError("readback fault")
++
++        # Model a delivery-only step with a spent placeholder in the scheduler output.
++        with torch.inference_mode():
++            old_output = w._poll(ft.schedule())
++            ticket = w.online.issue(w.online.bind([survivor]))
++        ticket.done.synchronize = hold
++        w._issued_keys = (survivor.replay_key,)
++        w._issued_ticket, w._result_ledger = ticket, previous
++        old = w._flight = w._pool.submit(
++            w._complete, ticket, (survivor,), {}, ["spent", "live"], old_output, 2, True, False
++        )
++        assert waiting.wait(2)
++        arrivals = [self.c.new("next", 127)] if join else []
++        routes = self.c.state.routes
++        before = routes.active
++        seen = []
++
++        def successor():
++            assert not old.done() and routes.ordered_read is ticket.read
++            assert routes.ordered_read.owners == before and len(routes.reads) == 1
++            assert "spent" in previous.live and "spent" not in w.ledger.live
++            assert w.ledger.live["live"] is survivor
++            if join:
++                assert w.ledger.live["next"].key == ("next", 0, 2)
++            ft.simulate(self.c, self.c.state.values)
++            seen.append(True)
++            release.set()
++
++        w.online.graphs[1 + int(join)].replay = successor
++        try:
++            if fail:
++                with self.assertRaisesRegex(ValueError, "readback fault"):
++                    self.wave(arrivals, ["live"], finished=["spent"])
++                assert routes.failed and w.pending is None
++            else:
++                current = self.wave(arrivals, ["live"], finished=["spent"])
++                assert current == ([[42], [55]] if join else [[55]])
++                assert old.result().sampled_token_ids == [[], [55]]
++                w._drain()
++                assert survivor.remaining == 37 and not routes.reads and routes.ordered_read is None
++            assert seen == [True]
++        finally:
++            release.set()
++
++    def test_issue_after_exit(self):
++        self._retired_transition(False)
++
++    def test_issue_during_refill(self):
++        self._retired_transition(True)
++
++    def test_failed_older_result_prevents_delivery(self):
++        self._retired_transition(True, fail=True)
++
+     def enable(self):
+         w = self.w
+         w._pool = self.enterContext(ThreadPoolExecutor(max_workers=1))

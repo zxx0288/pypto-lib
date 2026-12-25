@@ -1,0 +1,175 @@
+--- a/models/deepseek_v4_1_flash_pd6/markov.py
++++ b/models/deepseek_v4_1_flash_pd6/markov.py
+@@ -44,17 +44,23 @@
+ COMPACT_LANES_TILE = 64
+ COMPACT_ITEMS_TILE = 8
+
+-# Split-N TopK saturates all 64 AIVs at small DECODE_BATCH (strict net win for B <= 16).
++# Use two consecutive scan intervals per reference partition for EP8 K5.
++# Keep all other TopK66 geometry unchanged. Modes 3/4 are a paired ABI.
++_ORDERED8 = (DECODE_BATCH, EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 8, 1, 5)
+ if DECODE_BATCH <= 16:
+-    SPLIT_N_SHARDS = min(8, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
++    shard_limit = 4 if (EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 1, 5) else 8
++    SPLIT_N_SHARDS = min(shard_limit, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
+     while 64 % SPLIT_N_SHARDS != 0:
+         SPLIT_N_SHARDS -= 1
+ else:
+     SPLIT_N_SHARDS = 1
++if _ORDERED8:
++    assert COMPACT_AIV_WORKERS == 64
++    SPLIT_N_SHARDS = 8
+ SHARD_BUF_ROWS = DECODE_BATCH * SPLIT_N_SHARDS if SPLIT_N_SHARDS > 1 else 1
+ _MARKOV_MODE_DIRECT = 0
+-_MARKOV_MODE_SHARD = 1
+-_MARKOV_MODE_MERGE = 2
++_MARKOV_MODE_SHARD = 3 if _ORDERED8 else 1
++_MARKOV_MODE_MERGE = 4 if _ORDERED8 else 2
+
+ # L2 cache policy: pin W2 across steps 0->1, hit L2 and demote on step 2, keep logits L2-warm for TopK.
+ W2_CACHE_EARLY = pl.CachePolicy.NORMAL_PERSISTENT
+--- a/models/deepseek_v4_1_flash_pd6/kernels/markov_topk.cpp
++++ b/models/deepseek_v4_1_flash_pd6/kernels/markov_topk.cpp
+@@ -718,6 +718,9 @@
+     bool abort_when_nan_found;
+     int32_t idx_oob_fill;
+     float value_oob_fill;
++    // 0 is a normal scan. 1 and 2 take consecutive halves of the *parent*
++    // page stream without changing the parent hash, indices, or tail split.
++    uint32_t ordered_half;
+ };
+
+ /*
+@@ -1418,7 +1421,11 @@
+             prepare_short_row_vf<false>(ub, valid_len, topk, value_oob_fill, idx_oob_fill);
+         if (valid_len != 0) set_flag(PIPE_V, PIPE_MTE2, stage_free_events[0]);
+     } else {
+-        const uint32_t num_shuffle_pages = ceil_div(valid_len, SHUFFLE_PAGE_SIZE);
++        const uint32_t parent_pages = ceil_div(valid_len, SHUFFLE_PAGE_SIZE);
++        const uint32_t num_shuffle_pages = row.ordered_half ? parent_pages / 2 : parent_pages;
++        const uint32_t first_page = row.ordered_half == 2 ? num_shuffle_pages : 0;
++        if (row.ordered_half && (valid_len != 32320u || parent_pages != 16u ||
++                                  NUM_WARMUP_PAGES != 3u || row.ordered_half > 2u)) trap();
+         ascendc_assert(num_shuffle_pages <= MAX_SHUFFLE_PAGES, "topk shuffle page map overflow");
+         const uint64_t input_hash = ld_dev(reinterpret_cast<__gm__ uint64_t*>(row_in), int16_t(0));
+         const uint64_t permutation_seed = input_hash ^ uint64_t(valid_len);
+@@ -1430,7 +1437,7 @@
+         uint32_t num_warmup_elements = 0;
+         #pragma unroll 1
+         for (uint32_t logical_page_id = 0; logical_page_id < num_warmup_pages; ++logical_page_id) {
+-            const ShufflePage physical_page = permutation.get_page_id(logical_page_id);
++            const ShufflePage physical_page = permutation.get_page_id(first_page + logical_page_id);
+             const uint32_t page_offset = physical_page.start_offset;
+             const uint32_t page_count = physical_page.len;
+             auto* warmup_destination = ub.candidate_value + logical_page_id * SHUFFLE_PAGE_SIZE;
+@@ -1466,7 +1473,7 @@
+                 const uint32_t logical_page_id =
+                     num_warmup_pages + stable_idx * PAGES_PER_BLOCK + page;
+                 if (logical_page_id >= num_shuffle_pages) break;
+-                const ShufflePage physical_page = permutation.get_page_id(logical_page_id);
++                const ShufflePage physical_page = permutation.get_page_id(first_page + logical_page_id);
+                 const uint32_t page_offset = physical_page.start_offset;
+                 const uint32_t page_count = physical_page.len;
+                 pto_load_dynamic<float, SHUFFLE_PAGE_SIZE>(block_destination + page * SHUFFLE_PAGE_SIZE, row_in + page_offset, page_count);
+@@ -2248,6 +2255,7 @@
+     r.row_out_index = nullptr;
+     r.output_idx_offset = 0;
+     r.valid_len = VOCAB;
++    r.ordered_half = 0;
+     r.topk = TOPK;
+     r.return_value = true;
+     r.abort_when_nan_found = true;
+@@ -2274,23 +2282,21 @@
+         step);
+ }
+
+-static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
++// One writer per output tile, laid out [parent0.a,parent0.b,...].
++static __aicore__ __attribute__((noinline)) void scan_part(
++    __gm__ int64_t* args, uint32_t row, uint32_t worker, uint32_t partitions,
++    uint32_t part, uint32_t half_id) {
+     using namespace topk_select_ascend_fp32;
+-
+-    const uint32_t worker = get_block_idx(args);
+     const uint32_t step = static_cast<uint32_t>(args[16]);
+-    const uint32_t shards = static_cast<uint32_t>(args[17]);
+-    const uint32_t row = worker / shards;
+-    const uint32_t shard = worker % shards;
+-    const uint32_t shard_len = VOCAB / shards;
+-    const uint32_t shard_offset = shard * shard_len;
+-
++    const uint32_t shard_len = VOCAB / partitions;
++    const uint32_t shard_offset = part * shard_len;
+     RowArgs r;
+     r.row_in = sampling_data<float>(args, 0) + (row * QUERY_WIDTH + step) * VOCAB + shard_offset;
+     r.row_out_value = sampling_data<float>(args, 14) + worker * TOPK;
+     r.row_out_index = sampling_data<int32_t>(args, 15) + worker * TOPK;
+     r.output_idx_offset = static_cast<int32_t>(shard_offset);
+     r.valid_len = shard_len;
++    r.ordered_half = half_id;
+     r.topk = TOPK;
+     r.return_value = true;
+     r.abort_when_nan_found = true;
+@@ -2300,6 +2306,25 @@
+     Kernel<SAMPLING_CONFIG>::run(r);
+ }
+
++static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
++    const uint32_t worker = get_block_idx(args);
++    const uint32_t shards = static_cast<uint32_t>(args[17]);
++    if (args[18] == 3) {
++        if (shards != 8u) trap();
++        scan_part(args, worker / 8, worker, 4, (worker % 8) / 2, 1 + (worker & 1u));
++    } else {
++        scan_part(args, worker / shards, worker, shards, worker % shards, 0);
++    }
++}
++
++// FP32 stream filtering uses <= while radix selection separates -0 from +0.
++// Only an exponent-zero global boundary can expose that distinction (also
++// cover flush-to-zero). Replay the old four streams before sampling once.
++// The first four scratch tiles are private to this row and are InOut buffers.
++__aicore__ inline bool needs_reference(uint32_t threshold_bits) {
++    return (threshold_bits & 0x7f800000u) == 0u;
++}
++
+ static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args) {
+     using namespace topk_select_ascend_fp32;
+
+@@ -2311,7 +2336,21 @@
+     __gm__ float* shard_vals = sampling_data<float>(args, 14) + row * total_cand;
+     __gm__ uint32_t* shard_ids = sampling_data<uint32_t>(args, 15) + row * total_cand;
+
++    const bool ordered = args[18] == 4;
++    if (ordered && shards != 8u) trap();
+     Kernel<SAMPLING_CONFIG>::merge_from_gm_to_ub(shard_vals, shard_ids, total_cand, true);
++    // The merge already waits for V -> S on the nan counter after selection.
++    __ubuf__ Ub* merge_ub = reinterpret_cast<__ubuf__ Ub*>(0);
++    if (ordered && needs_reference(merge_ub->threshold[0])) {
++        asc_sync_pipe(PIPE_ALL);
++        #pragma unroll 1
++        for (uint32_t part = 0; part < 4; ++part) {
++            scan_part(args, row, row * 8 + part, 4, part, 0);
++            // Drain stores before reusing the same UB and reloading scratch.
++            asc_sync_pipe(PIPE_ALL);
++        }
++        Kernel<SAMPLING_CONFIG>::merge_from_gm_to_ub(shard_vals, shard_ids, 4 * TOPK, true);
++    }
+     // args[8] is an unused read-only dependency anchor (confidence) so markov_confidence_all
+     // executes inside step-2 markov_w2's AIV shadow instead of being deferred to step end.
+     sample_publish_gather_ub(
+@@ -2341,10 +2380,12 @@
+     const uint32_t mode = static_cast<uint32_t>(args[18]);
+     if (mode == 0u) {
+         markov_fused::run_direct(args);
+-    } else if (mode == 1u) {
++    } else if (mode == 1u || mode == 3u) {
+         markov_fused::run_shard(args);
++    } else if (mode == 2u || mode == 4u) {
++        markov_fused::run_merge(args);
+     } else {
+-        markov_fused::run_merge(args);
++        trap();
+     }
+     asc_sync_pipe(PIPE_ALL);
+ }

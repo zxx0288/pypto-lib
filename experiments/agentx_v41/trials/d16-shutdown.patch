@@ -1,0 +1,293 @@
+diff --git a/d16_cli.py b/d16_cli.py
+new file mode 100644
+--- /dev/null
++++ b/d16_cli.py
+@@ -0,0 +1,19 @@
++"""Run the same CLI with a job-private replacement for the HTTP launcher."""
++import importlib.util
++import os
++from pathlib import Path
++import runpy
++import shutil
++import sys
++
++class LocalLauncher:
++    @staticmethod
++    def find_spec(fullname, path=None, target=None):
++        if fullname == 'vllm.entrypoints.launcher':
++            return importlib.util.spec_from_file_location(fullname, Path(os.environ['job'])/'d16_launcher.py')
++
++if __name__ == '__main__':
++    if 'vllm.entrypoints.launcher' in sys.modules:
++        raise RuntimeError('vLLM already initialized')
++    sys.meta_path.insert(0, LocalLauncher)
++    runpy.run_path(shutil.which('vllm'), run_name='__main__')
+diff --git a/d16_drain.py b/d16_drain.py
+new file mode 100644
+--- /dev/null
++++ b/d16_drain.py
+@@ -0,0 +1,87 @@
++"""GraphLocal only. No modification to the installed engine or its error paths."""
++import asyncio
++import hashlib
++import json
++import os
++from pathlib import Path
++
++LAUNCHER = 'caf4c4517a62f05abe5998409de73af70e91d99dfab3819a4b359ba44af0da91'
++ASYNC = '81a0cae6d5da22140f509a59d6c6bb8fc6ee1572da2a2cd793b5830222d18bcc'
++
++def render(launcher, engine):
++    for data, digest in ((launcher, LAUNCHER), (engine, ASYNC)):
++        if hashlib.sha256(data).hexdigest() != digest:
++            raise RuntimeError("Unknown vLLM lifecycle implementation")
++    src = launcher.decode()
++    call = '        await loop.run_in_executor(\n            None, partial(engine_client.shutdown, timeout=timeout)\n        )'
++    if src.count(call) != 1:
++        raise RuntimeError("unexpected shutdown site")
++    before = '''        from d16_drain import quiesce, mark
++        receipt = None
++        try:
++            receipt = await quiesce(engine_client, watchdog_task)
++        except Exception:
++            logger.exception("D16 drain failed")
++'''
++    after = '''
++        if receipt is not None:
++            mark(*receipt, "closed")'''
++    return src.replace(call, before + call + after)
++
++def prepare(core):
++    src = render((core/'entrypoints/launcher.py').read_bytes(),
++                 (core/'v1/engine/async_llm.py').read_bytes())
++    compile(src, 'd16_launcher.py', 'exec')
++    Path('d16_launcher.py').write_bytes(src.encode())
++
++def authorize(root, group, ids):
++    if len(ids)!=8 or group != int((root/'engine.pid').read_text()):
++        raise RuntimeError('Unexpected process group')
++    if not all((root/f'group-5-{i}.idle').is_file() for i in range(8)) or (root/'stop').exists():
++        raise RuntimeError('Incomplete drain')
++    with (root/'drain.ready').open('x') as f:
++        json.dump([group, sorted(ids)], f)
++
++def mark(root, pid, stage):
++    (root/f'drain.{pid}.{stage}').touch(exist_ok=False)
++
++async def quiesce(client, watchdog):
++    root = Path(os.environ['job'])
++    if not (root/'drain.ready').exists():
++        return None  # normal vLLM path on external stop or service failure
++    group, ids = json.loads((root/'drain.ready').read_text())
++    pid = os.getpid()
++    if (group != os.getpgrp() or group != os.getsid(0) or pid not in ids or len(set(ids)) != 8
++            or (root/'stop').exists() or client.errored
++            or client.output_processor.has_unfinished_requests()):
++        raise RuntimeError("No verified idle API")
++    handler = client.output_handler
++    if handler is None or handler.done() or handler.get_loop() is not asyncio.get_running_loop():
++        raise RuntimeError("No live output reader")
++    # is_running becomes false on intentional cancellation. Stop its watchdog
++    # first, without ignoring any already observed engine failure.
++    watchdog.cancel()
++    if not handler.cancel():
++        raise RuntimeError("Reader exited before drain")
++    _, pending = await asyncio.wait([handler, watchdog], timeout=2)
++    if pending or not handler.cancelled() or not watchdog.cancelled():
++        raise RuntimeError("Unable to quiesce idle reader")
++    if client.engine_core.resources.engine_dead or client.output_processor.has_unfinished_requests():
++        raise RuntimeError("Engine failure or late arrivals during drain")
++    mark(root, pid, 'idle')
++    deadline = asyncio.get_running_loop().time()+3
++    while not all((root/f'drain.{i}.idle').exists() for i in ids):
++        if (root/'stop').exists() or asyncio.get_running_loop().time() >= deadline:
++            raise TimeoutError("Incomplete API reader barrier")
++        await asyncio.sleep(.01)
++    if client.output_processor.has_unfinished_requests():
++        raise RuntimeError("Request during shutdown")
++    return root, pid
++
++def check_closed(root, ids):
++    if not all((root/f'drain.{i}.{stage}').is_file() for i in ids for stage in ('idle','closed')):
++        raise RuntimeError("Missing clean API receipts")
++    raw = (root/'engine.log').read_bytes()
++    if any(b in raw for b in (b'EngineDeadError', b'Traceback (most recent call last)', b'output_handler failed')):
++        raise RuntimeError('Engine log rejected')
++
+diff --git a/d16_state.py b/d16_state.py
+new file mode 100644
+--- /dev/null
++++ b/d16_state.py
+@@ -0,0 +1,82 @@
++"""Local D16 test adapter. No new model input, no synthetic requests."""
++import hashlib
++from pathlib import Path
++
++POOLS = ("mtp_token_ids_pool","mtp_confidence_pool","mtp_logprobs_index_pool","mtp_logprobs_pool")
++
++def refresh(state, rows):
++    # The production init resets tokens/meta and draft KV but not the five
++    # compact proposal rows attached to a recycled physical slot. Restore
++    # just those rows from the same immutable host defaults as cold start.
++    arriving = [r for r in rows if not r.bound]
++    if not arriving:
++        return
++    slots = [r.slot for r in rows]
++    if len(set(slots)) != len(slots) or any(not 0 <= s < 16 for s in slots):
++        raise RuntimeError("Invalid handoff slots")
++    with state.routes.lock:
++        if state.routes.reads or any(state.owners[r.slot] is not None for r in arriving):
++            raise RuntimeError("Attempted proposal reset before retirement")
++    for r in arriving:
++        span = slice(5*(r.slot+1), 5*(r.slot+2))
++        for name in POOLS:
++            src=state.resources.state[name][state.rank,span]
++            dst=state.values[name][span]
++            if src.shape != dst.shape or len(src)!=5 or src.dtype!=dst.dtype:
++                raise RuntimeError("D16 proposal ABI changed")
++            dst.copy_(src)
++
++def snapshot(t):
++    return hashlib.sha256(t.detach().contiguous().cpu().numpy().tobytes()).hexdigest()[:24]
++
++def verify_bind(state,rows):
++    binding=tuple(req.replay_key for req in rows)
++    if binding!=state._binding or tuple(req.key for req in rows)!=state.routes.active:
++        raise RuntimeError("Stale D16 owner vector")
++    n=len(rows)
++    for name in ('slot_ids','generations','sampling_seeds','sampling_temperatures','sampling_top_ps'):
++        if snapshot(state.values[name][:n])!=snapshot(state._tables[name][:n]):
++            raise RuntimeError("Stale device "+name)
++    for i,req in enumerate(rows):
++        h=state._tables
++        params=req.replay_key[1]
++        if (int(h['slot_ids'][i])!=req.slot or int(h['generations'][i])!=req.generation
++            or (params is not None and int(h['sampling_seeds'][i])!=params[2])):
++            raise RuntimeError("Bad D16 row identity")
++    return binding
++
++def install(worker,audit):
++    """Check device-visible controls on ownership changes only. Fingerprint
++    first and follow-up logits inside the existing rank stage before reuse.
++    This instrumented harness is for correctness, never a throughput baseline.
++    """
++    online=worker.online
++    state=online.request
++    original=online.bind
++    launch=online._launch
++    last=None
++    watch=0
++    def bind(rows,wait=True):
++        nonlocal last,watch
++        bound=original(rows,wait=wait)
++        if state._binding!=last:
++            last=verify_bind(state,rows)
++            watch=2
++        return bound
++    def checked_launch(n,slot,graph):
++        nonlocal watch
++        ticket=launch(n,slot,graph)
++        if watch and n:
++            watch-=1
++            v=state.values
++            # Consecutive positions of an unchanged request are comparable
++            # even if physical row numbers change. Never record prompt text.
++            x=v['sample_logits_buf'][:6*n:6].contiguous().cpu()
++            for i,((rid,s,g),params) in enumerate(last):
++                audit('d16_transition',key=hashlib.sha256(rid.encode()).hexdigest()[:20],
++                      wave=worker._wave_id,rank=state.rank,row=i,slot=s,generation=g,
++                      live=n,seed=params[2] if params else None,logits=snapshot(x[i]))
++        return ticket
++    online.bind=bind
++    online._launch=checked_launch
++
+--- a/prepare.py
++++ b/prepare.py
+@@ -2,6 +2,8 @@
+ import os,json,hashlib,shutil
+ D=P(os.environ['D'])
+ B=P(os.environ['B'])
++from d16_drain import prepare
++prepare(D/'combo_core/vllm')
+ L=D/'run027q/decode'
+ s=(L/'decode.sh').read_text()
+ s=s[:s.index('if [[ "$ENABLE_MOONCAKE"')]+'export PYTHONHASHSEED=0 ACL_OP_INIT_MODE=2\n'+s[s.index('source ../../runtime_native.sh'):]
+@@ -22,7 +24,7 @@
+ s=s[:s.index('  --profiler-config')]+'  "$'+'{ARGS[@]}"\n'
+ assert 'kv-transfer-config' not in s and 'LocalScheduler' in s and 'GraphLocal' in s and '--max-num-batched-tokens 2048' in s
+ assert s.count('vllm serve /path/to/model')==1
+-s=s.replace('vllm serve /path/to/model','vllm serve "$MODEL_PATH"')
++s=s.replace('vllm serve /path/to/model','python -B "$job/d16_cli.py" serve "$MODEL_PATH"')
+ assert '--max-num-seqs "$d_slots"' in s and '--gpu-memory-utilization 0.93' in s
+ s=s.replace('d_tokens=$(( d_required > 50 ? d_required : 50 ))','d_tokens=2048')
+ assert 'd_tokens=2048' in s and 'd_rows=$((6 * d_slots))' in s and 'num_speculative_tokens":5' in s
+--- a/supervise.py
++++ b/supervise.py
+@@ -67,13 +67,15 @@
+     for pid in ids:
+         if os.getpgid(pid)!=p.pid or os.getsid(pid)!=p.pid:
+             raise RuntimeError('Unexpected service group')
++    from d16_drain import authorize, check_closed
++    authorize(Path.cwd(), p.pid, ids)
+     say('API_DRAIN',len(ids))
+     for pid in sorted(ids):
+         try:
+             if os.getpgid(pid)==p.pid and os.getsid(pid)==p.pid:os.kill(pid,signal.SIGTERM)
+         except ProcessLookupError:pass
+-    try:p.wait(timeout=12)
+-    except subprocess.TimeoutExpired:say('API_DRAIN group fallback')
++    if p.wait(timeout=12)!=0:raise RuntimeError('API group exited abnormally')
++    check_closed(Path.cwd(), ids)
+
+ def main():
+     signal.signal(signal.SIGTERM,terminate)
+@@ -144,7 +146,6 @@
+             progress_guard()
+         submit_base(pool,plan,call,check_progress)
+         idle(Path.cwd(),5,alive,timeout=20)
+-        Path('success').touch()
+         stop_idle_api(p)
+         say('complete')
+     finally:
+@@ -154,4 +155,5 @@
+         except ProcessLookupError:Path("reaped").write_text(str(p.pid))
+         else:raise RuntimeError("engine group still present")
+         say('drained')
++    Path('success').touch(exist_ok=False)
+ if __name__=='__main__':main()
+--- a/worker_local.py
++++ b/worker_local.py
+@@ -277,7 +277,17 @@
+         with torch.inference_mode(False):
+             self._local_vote=ScheduleAgreement(self.group)
+         if config is None:config=kw.pop('kv_cache_config')
+-        return super().initialize_from_config(config,**kw)
++        result=super().initialize_from_config(config,**kw)
++        from d16_state import install
++        install(self,audit)
++        self._transition_guard=True
++        return result
++
++    def _bind_rows(self,rows,prepared=None):
++        if getattr(self,'_transition_guard',False):
++            from d16_state import refresh
++            refresh(self.online.request,rows)
++        return super()._bind_rows(rows,prepared)
+
+     def _close_pipeline(self):
+         self._local_ready.clear()
+@@ -326,6 +336,14 @@
+                         raise ValueError("Unexpected native token on local prefix")
+                     self._local_out=merge_output(out,[],{})
+                     from local_ready import record
++                    # Local N-1 must be visible to the reset/import stream
++                    # before publishing a receipt, even after a mixed batch.
++                    if getattr(self,'_transition_guard',False):
++                        producer=torch.npu.current_stream()
++                        event=torch.npu.Event()
++                        event.record(producer)
++                        event.synchronize()
++                        if not event.query():raise RuntimeError("Incomplete local N-1")
+                     record(self._local_ready,batch,local,self._split.waiting,self.online.stream)
+             audit("local_prefix",wave=self._wave_id+1,rank=self.online.rank,
+                   rows=len(local.num_scheduled_tokens) if local else 0,entered_ns=start)

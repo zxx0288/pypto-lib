@@ -1,0 +1,191 @@
+--- a/integration/overlay/wzc_online/transfer_four.py
++++ b/integration/overlay/wzc_online/transfer_four.py
+@@ -373,7 +373,7 @@
+         return {**src, **self.frozen}, self.bindings
+
+
+-def transfer(src, values, plan, layers, slot, length, context, *, allow_requantize=False, draft_start=0, metrics=None, packed=None, hint=None, decisions=None, dirty_end=None, direct_history=False, validated=None, defer_checks=False, prepared=None):
++def transfer(src, values, plan, layers, slot, length, context, *, allow_requantize=False, draft_start=0, metrics=None, packed=None, hint=None, decisions=None, dirty_end=None, direct_history=False, validated=None, defer_checks=False, prepared=None, flag_copy=None):
+     if defer_checks and not direct_history:
+         raise ValueError("Grouped checks require direct native reads")
+     if not (0 <= slot < plan.request_slots and 0 <= length <= context):
+@@ -447,6 +447,10 @@
+     # Only native target pages are live at a fresh handoff. Preserve the
+     # generic path for a retained draft history or an empty prompt.
+     group_windows = _batch_window and length > 0 and draft_start == length
++    # An early mask may only precede private writes. All native reads, including
++    # index tails, and all source validation must be ordered before it.
++    split = flag_copy is not None and defer_checks and direct_history and group_windows
++    late_zero = []
+     pieces = []
+     views = []
+     windows = _window_layers(values, plan, len(layers))
+@@ -465,7 +469,11 @@
+                 continue
+             dest = windows[i] if family == "window" else values["draft_window_cache"][i]
+             if family != "draft" or not cleared:
+-                dest[slot * 3:slot * 3 + 3].zero_()
++                target_slice = dest[slot * 3:slot * 3 + 3]
++                if split and family == "draft":
++                    late_zero.append(target_slice)
++                else:
++                    target_slice.zero_()
+             if valid_start == length:
+                 continue
+             pages = device_gather(src[family, i], first, count, page_ids).view(torch.uint8).view(-1, PAGE, 544)
+@@ -498,7 +506,13 @@
+                     original = target[donor * span:donor * span + skip].view(torch.uint8)
+                     dest[:skip * rows].copy_(original.view(skip * rows, dest.shape[1]))
+             if not cleared and clear_pages * rows > (live if name == "compressed_cache_pool" else 0):
+-                _clear_range(name, dest, live, clear_pages * rows).zero_()
++                region = _clear_range(name, dest, live, clear_pages * rows)
++                if split and name == "compressed_cache_pool":
++                    # Only the unoccupied suffix. Index buffers are cleared
++                    # before copying their live partial page as usual.
++                    late_zero.append(region)
++                else:
++                    region.zero_()
+             required = (live + rows - 1) // rows
+             if required > 0:
+                 blocks = src[name, layer][1]
+@@ -552,6 +566,8 @@
+     scale_flags = _check_native_scales(bindings, page_ids, checked) if direct_history and skip > checked else []
+     flags.extend(scale_flags)
+     if not flags:
++        for region in late_zero:
++            region.zero_()
+         if defer_checks:
+             return None, lambda _: (0, bindings)
+         return 0, bindings
+@@ -559,6 +575,10 @@
+
+     # The slot is private, drained and unpublished. Keep only the leased
+     # source views across the group fence, not two large windows per arrival.
++    if split:
++        combined = flag_copy(combined)
++        for region in late_zero:
++            region.zero_()
+     provisional = defer_checks and group_windows and bool(pieces)
+     if provisional:
+         _write_window(staged, destinations, length)
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -147,14 +147,43 @@
+         self.done = torch.npu.Event()
+         self.ready = self.used = False
+         self.errors, self.decisions = [], []
+-
+-    def wait(self):
++        self.mask_done = None
++        self.ordered_stream = None
++        self.mask_pending = None
++        self.private_pending = None
++
++    def copy_mask(self, mask):
++        """Keep full validation on host. Private-only writes follow this fence."""
++        if self.mask_done is not None or self.ready:
++            raise RuntimeError("Duplicate import mask")
++        host = mask.to("cpu", non_blocking=True)
++        self.mask_done = torch.npu.Event()
++        self.mask_done.record(torch.npu.current_stream())
++        return host
++
++    def wait(self, *, ordered_stream=None):
+         if self.ready:
+             raise RuntimeError("Repeated KV import wait")
+-        self.done.synchronize()
++        if ordered_stream is None or self.mask_done is None:
++            self.done.synchronize()
++        else:
++            if torch.npu.current_stream() != ordered_stream:
++                raise RuntimeError("Wrong import consumer stream")
++            # All native reads and validation D2H precede mask_done. The
++            # remaining producer operations only write a disjoint private
++            # suffix, draft and provisional window. Order repairs and replay
++            # behind those writes without blocking the host on them.
++            self.mask_pending = not self.mask_done.query()
++            if self.mask_pending:
++                self.mask_done.synchronize()
++            self.private_pending = not self.done.query()
++            ordered_stream.wait_event(self.done)
++            self.ordered_stream = ordered_stream
+         self.ready = True
+
+     def consume(self, req, src, dirty, requantize):
++        if self.ordered_stream is not None and torch.npu.current_stream() != self.ordered_stream:
++            raise RuntimeError("KV import consumer changed stream")
+         if (not self.ready or self.used or req.key != self.key or self.source(req) != self.proof
+                 or self.dirty != dirty or self.requantize != requantize
+                 or self.snapshot != self.addresses(src)):
+@@ -332,12 +361,14 @@
+             if self.reuse_packed:
+                 local = PackedHistory(self.capacity)
+                 local.entries[:] = self.validated.entries
++            split = single_flags and os.getenv("PD_KV_SPLIT_FENCE") == "1"
+             pending.result = transfer(
+                 src, self.values, self.plan, self.layers, req.slot, req.computed, self.context,
+                 allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
+                 direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
+-                hint=req.private.get(FIELD), decisions=pending.decisions)
+-            if single_flags:
++                hint=req.private.get(FIELD), decisions=pending.decisions,
++                **({"flag_copy": pending.copy_mask} if split else {}))
++            if single_flags and pending.mask_done is None:
+                 # Include validation D2H in the producer event. A later flags.cpu()
+                 # must not drain the graph stream while it is running the old wave.
+                 flags, finish = pending.result
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -3,6 +3,7 @@
+ from contextlib import nullcontext, contextmanager
+ import hashlib
+ import os
++_SPLIT_IMPORT = os.getenv("PD_KV_SPLIT_FENCE") == "1"
+ _EMPTY_ADMIT = os.getenv("PD_EMPTY_ADMIT") == "1"
+ _EMPTY_POLL = os.getenv("PD_EMPTY_POLL") == "1"
+ _ASYNC_TAIL = os.getenv("PD_ASYNC_TAIL") == "1"
+@@ -390,7 +391,11 @@
+         shadow = None
+         if inputs and not self._flight.done():
+             early = _EARLY_IMPORT and (len(arrivals) == 1 or request.check_import_batch(arrivals))
+-            if _SHADOW and len(inputs) == len(arrivals):
++            # The shadow plan consumes only the already frozen bindings.
++            # Prepare it while the single import and mask copy run.
++            late_shadow = (_SPLIT_IMPORT and _SHADOW and turnover.ENABLED and early
++                           and len(arrivals) == len(inputs) == 1)
++            if _SHADOW and len(inputs) == len(arrivals) and not late_shadow:
+                 shadow = request.routes.prepare_shadow(rows, inputs, self._settle_event)
+             if _PRIVATE_RESET:
+                 for req in arrivals:
+@@ -405,6 +410,8 @@
+                             request.start_private_reset(fence, item, self._settle_event, worker=self, req=req)
+                     else:
+                         request.start_private_reset(fence, item, self._settle_event)
++            if late_shadow:
++                shadow = request.routes.prepare_shadow(rows, inputs, self._settle_event)
+         return PendingJoin(fences, clone, poll, rows, arrivals, tuple(batch.num_scheduled_tokens.items()),
+                            inputs, shadow)
+
+@@ -620,7 +627,11 @@
+                 if imports:
+                     t0 = time.perf_counter_ns()
+                     for imported in imports:
+-                        imported.wait()
++                        if (_SPLIT_IMPORT and transition == "join" and len(imports) == 1
++                                and imported.mask_done is not None):
++                            imported.wait(ordered_stream=self.online.stream)
++                        else:
++                            imported.wait()
+                     import_wait_ns = time.perf_counter_ns() - t0
+                 reset_wait_ns = 0
+                 if resets:
+@@ -705,6 +716,9 @@
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
+                   early_import=bool(imports), import_count=len(imports), import_wait_us=import_wait_ns//1000,
+                   import_old_pending=bool(imports and imports[-1].old_pending),
++                  split_import=bool(imports and getattr(imports[-1], "ordered_stream", None) is not None),
++                  mask_pending=getattr(imports[-1], "mask_pending", None) if imports else None,
++                  private_pending=getattr(imports[-1], "private_pending", None) if imports else None,
+                   shadow_prepared=bool(join and join.shadow),
+                   direct_table=bool(join and join.shadow and self.online.request.routes.back.stage_only),
+                   host_arrivals=staged is not None, host_prepare_us=host_ns//1000,

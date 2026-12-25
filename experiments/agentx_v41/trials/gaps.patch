@@ -1,0 +1,3034 @@
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -19,9 +19,9 @@
+ import torch.distributed as dist
+ from vllm.v1.outputs import AsyncModelRunnerOutput
+ from vllm_ascend.worker.worker import NPUWorker
+
+-from .protocol import WIDTH, service_slots, Ledger, check_config, merge_output, verify_receipt
++from .protocol import GAPS, WIDTH, service_slots, Ledger, check_config, merge_output, verify_receipt
+
+ log = logging.getLogger("vllm.wzc_online")
+
+
+@@ -334,9 +334,12 @@
+                 or self._settle_event is None or self._settle_event.query()):
+             return None
+         request = self.online.request
+         issued = tuple(key for key, _ in self._issued_keys)
+-        vacant = _SINGLE and not batch.finished_req_ids and len(batch.scheduled_new_reqs) == 1
++        vacant = (_SINGLE and not batch.finished_req_ids and
++                  (len(batch.scheduled_new_reqs) == 1 or
++                   (GAPS and self.ledger.capacity == 8 and _BATCH_JOIN
++                    and 1 < len(batch.scheduled_new_reqs) <= self.ledger.capacity - len(issued))))
+         with self._lock:
+             fork = self.ledger.fork_join(batch, issued, vacant=vacant)
+         if fork is None:
+             return None
+@@ -353,13 +356,16 @@
+         arrivals = tuple(clone.live[r.req_id] for r in batch.scheduled_new_reqs)
+         if {q.key for q in arrivals} != {q.key for q in rows if not q.bound}:
+             raise RuntimeError("Changed provisional arrivals")
+         if vacant:
+-            req, = arrivals
+-            fence = request.routes.preview_vacancy(req.key, issued)
+-            if fence is None or request.owners[req.slot] is not None:
++            # Acquire every independent vacancy before starting any import.
++            if len(arrivals) > 1 and not request.check_import_batch(arrivals):
+                 return None
+-            fences[req.slot] = fence
++            for req in arrivals:
++                fence = request.routes.preview_vacancy(req.key, issued)
++                if fence is None or req.slot in fences or request.owners[req.slot] is not None:
++                    return None
++                fences[req.slot] = fence
+         if not _BATCH_JOIN and arrivals[0].slot not in fences:
+             return None
+         for req in arrivals:
+             if req.slot not in fences:
+@@ -372,9 +378,9 @@
+                 break
+             inputs[req.key] = request.prepare_inputs(self, req)
+         shadow = None
+         if inputs and not self._flight.done():
+-            early = _EARLY_IMPORT and (len(arrivals) == 1 or request.check_import_batch(arrivals))
++            early = _EARLY_IMPORT and (len(arrivals) == 1 or vacant or request.check_import_batch(arrivals))
+             if _SHADOW and len(inputs) == len(arrivals):
+                 shadow = request.routes.prepare_shadow(rows, inputs, self._settle_event)
+             if _PRIVATE_RESET:
+                 for req in arrivals:
+@@ -387,11 +393,19 @@
+                         request.start_private_reset(fence, item, self._settle_event)
+         return PendingJoin(fences, clone, poll, rows, arrivals, tuple(batch.num_scheduled_tokens.items()),
+                            inputs, shadow)
+
+-    def _plan(self, batch, staged=None, join=None):
++    def _plan(self, batch, staged=None, join=None, *, held=None, preview=None):
+         """Retire exactly the generations removed by the native scheduler."""
+         self.online.request.routes.check_writes(batch)
++        if held is not None:
++            poll, rows = self.ledger.plan(batch, hold_finished=True)
++            if (tuple(q.replay_key for q in rows) != self._issued_keys
++                    or {k[0] for k in held} != batch.finished_req_ids):
++                raise RuntimeError("Changed survivor mapping")
++            return poll, rows
++        if preview is not None and not batch.finished_req_ids:
++            return self.ledger.apply_rows(batch, *preview)
+         if join is None and not (batch.finished_req_ids or batch.preempted_req_ids):
+             return self.ledger.plan(batch, staged)
+         if self._flight is not None:
+             raise RuntimeError("Cannot retire a slot with an outstanding decode")
+@@ -430,16 +444,34 @@
+             return join.poll, rows
+         self.online.request.routes.require_drained()
+         retiring = batch.finished_req_ids | (batch.preempted_req_ids or set())
+         keys = [self.ledger.live[rid].key for rid in retiring if rid in self.ledger.live]
+-        result = self.ledger.plan(batch, staged)
++        result = (self.ledger.apply_rows(batch, *preview) if preview is not None
++                  else self.ledger.plan(batch, staged))
+         for key in keys:
+             slot = key[1]
+             owners = self.online.request.owners
+             self.online.request.routes.retire(key)
+             if owners[slot] == key:
+                 owners[slot] = None
+         return result
++
++    def _finish_held(self, held):
++        # Called only after the preceding result group committed. The *new*
++        # replay is already in flight and references only disjoint survivors.
++        state = self.online.request
++        with self._lock:
++            for key in held:
++                rid, slot, generation = key
++                req = self.ledger.live[rid]
++                if (req.key != key or req.remaining or self.ledger.epochs[slot] != generation
++                        or state.owners[slot] != key):
++                    raise RuntimeError("Stale deferred release")
++            state.routes.release_spent(held, tuple(k for k, _ in self._issued_keys))
++            for rid, slot, _ in held:
++                del self.ledger.live[rid]
++                self.ledger.origins.pop(rid, None)
++                state.owners[slot] = None
+
+     def _wave(self, batch):
+         try:
+             return self._wave_with_routes(batch)
+@@ -499,8 +531,10 @@
+     def _wave_with_routes(self, batch):
+         started = time.perf_counter_ns()
+         entered_ns = time.time_ns() if _WINDOW_TIMES else 0
+         after_settle = self._settle_pending
++        held = snapshot = preview = packed = None
++        packed_used = False
+         drain_ns = 0
+         from dspark_kernel import rank_local_stage
+         # Every DP participant (including an idle one) runs precisely one
+         # PyPTO call. Only the local binding determines whether its previous
+@@ -521,15 +555,43 @@
+                     else:
+                         blocker = self.ledger.pipeline_blocker(batch, terminal=True)
+                         if getattr(batch, "kv_cache_block_copies", None):
+                             blocker = "native_page_copy"
+-                    if after_settle and blocker is None:
++                    if (GAPS and batch is not None and self.ledger.capacity == 8
++                            and self.online.capture and self._flight is not None
++                            and not self._flight.done() and self._pool is not None):
++                        if (blocker == "finished" or
++                                (after_settle and blocker in (None, "remaining", "live_mismatch", "total_width"))):
++                            retiring = self.ledger.release_candidates(batch, self._issued_keys)
++                            if retiring is not None:
++                                state = self.online.request
++                                issued = tuple(k for k, _ in self._issued_keys)
++                                spent = tuple(q.key for q in self.ledger.live.values() if q.remaining == 0)
++                                if (all(state.owners[k[1]] == k for k in (*issued, *spent))
++                                        and state.routes.can_defer_finished_release(issued, spent)):
++                                    held, blocker = retiring, None
++                        if held is None and (after_settle or blocker in ("remaining", "finished", "live_mismatch")):
++                            snapshot = self.ledger.snapshot_rows(batch)
++                    if after_settle and blocker is None and held is None:
+                         blocker = "pending_delivery"
+-                    if blocker is None and self._flight is not None:
++                    if held is None and blocker is None and self._flight is not None:
+                         keys = () if batch is None else tuple(
+                             self.ledger.live[rid].replay_key for rid in batch.num_scheduled_tokens)
+                         if keys != self._issued_keys:
+                             blocker = "binding_changed"
++                if snapshot is not None and not self._flight.done():
++                    try:
++                        # Planning mutates only cloned rows. A short reservation
++                        # may become legal after acceptance; retry it after drain.
++                        try:
++                            preview = (snapshot, *snapshot.plan(batch))
++                        except (ValueError, RuntimeError):
++                            preview = None
++                        if preview is not None and _SHADOW and not self._flight.done():
++                            packed = self.online.request.routes.preview_rows(preview[2], self._settle_event)
++                    except BaseException:
++                        self._drain()
++                        raise
+                 late_drain = self._empty_admit_safe(batch, blocker)
+                 join = None
+                 join_ns = 0
+                 join_live = False
+@@ -585,9 +647,9 @@
+                             blocker = self.ledger.pipeline_blocker(batch, terminal=True, drained=True)
+                         if (_ASYNC_TAIL and blocker in ("remaining", "live_mismatch", "total_width")
+                                 and self._flight is None and self._pool is not None and self.online.capture):
+                             settle = self.ledger.can_settle(batch)
+-                        poll, rows = self._plan(batch, staged, join)
++                        poll, rows = self._plan(batch, staged, join, held=held, preview=preview)
+                         order = list(batch.num_scheduled_tokens)
+                     blocker = blocker or ("not_captured" if not self.online.capture
+                                           else self.ledger.defer_blocker(rows, terminal=True))
+                 planned = time.perf_counter_ns()
+@@ -603,8 +665,13 @@
+                           and self.ledger.defer_blocker(rows, terminal=True, delivery_only=True) is None)
+                 defer = self._pool is not None and (blocker is None or first > 0 or tail or settle)
+                 if not defer:
+                     self._drain()
++                    if held:
++                        # The previous result may commit after the eligibility
++                        # check, shortening a survivor enough to force sync.
++                        self._finish_held(held)
++                        held = None
+                     late_drain = False
+                 if batch is not None:
+                     if late_drain:
+                         self._check_flight()
+@@ -614,8 +681,10 @@
+                     self._drain()
+                     drain_ns = time.perf_counter_ns() - t0
+                 self._check_flight()
+                 polled = time.perf_counter_ns()
++                if packed is not None:
++                    packed_used = self.online.request.routes.accept_rows(packed, rows)
+                 # No generation admission implies no pending import stream.
+                 bound = self._bind_rows(rows, join.inputs if join else None) if first else self.online.bind(rows, wait=True)
+                 bound_ns = time.perf_counter_ns()
+                 self._wave_id += 1
+@@ -630,13 +699,17 @@
+             with launch:
+                 ticket = self.online.issue(bound)
+                 submitted = time.perf_counter_ns()
+         confirmed = time.perf_counter_ns()
+-        if _WINDOW_TIMES and (first or blocker or after_settle or wave % 256 == 0 or
++        if _WINDOW_TIMES and (first or blocker or after_settle or held or wave % 256 == 0 or
+                               (rows and not overlap and voted - started > 4_000_000)):
+             audit("wave_timing", wave=wave, rank=self.online.rank, rows=len(rows),
+                   first=first, reason=blocker, deferred=defer, tail=tail,
+                   settle=settle, after_settle=after_settle,
++                  held_release=len(held or ()), survivor_replay=held is not None,
++                  rows_preplanned=preview is not None,
++                  exit_prepacked=packed_used, multi_vacant=bool(join and not batch.finished_req_ids
++                                                               and len(join.arrivals) > 1),
+                   join_prepared=join is not None, join_live=join_live, join_us=join_ns//1000,
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
+                   early_import=bool(imports), import_count=len(imports), import_wait_us=import_wait_ns//1000,
+                   import_old_pending=bool(imports and imports[-1].old_pending),
+@@ -663,17 +736,25 @@
+                 self._drain()
+             except BaseException:
+                 ticket.collect()
+                 raise
++            release_error = None
++            if held:
++                try:
++                    self._finish_held(held)
++                except BaseException as exc:
++                    # All ranks must still reclaim this ticket and join the
++                    # result vote. Propagate the failure through that FIFO item.
++                    release_error = exc
+             # issue() has ordered first-token sampling, state and the readback
+             # on one stream. A same-generation successor can now be submitted.
+             with self._lock:
+                 for req in rows:
+                     if not req.bound:
+                         self.ledger.mark_first_queued(req)
+             self._issued_keys = tuple(req.replay_key for req in rows)
+             self._flight = self._pool.submit(self._complete, ticket, tuple(rows), answers, order, out,
+-                                              wave, True, overlap)
++                                              wave, True, overlap, release_error)
+             self._settle_event = getattr(ticket, "done", None) if _PREPARE_JOIN else None
+             self._settle_pending = settle
+             if order is not None:
+                 self.pending = DeferredTokens(self._flight, wave)
+@@ -689,13 +770,16 @@
+         except BaseException:
+             self.online.request.routes.quarantine()
+             raise
+
+-    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap):
++    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap,
++                          release_error=None):
+         from dspark_kernel import rank_local_stage
+         merged = None
+         with rank_local_stage(self._result_group, "validate K5 output before delivery", status=self._result_status):
+             results = ticket.collect() if ticket is not None else []
++            if release_error is not None:
++                raise release_error
+             with self._lock:
+                 for req, (count, ids) in zip(rows, results, strict=True):
+                     tokens = self.ledger.preview(req, count, ids)
+                     answers[req.rid] = tokens
+--- a/integration/overlay/wzc_online/protocol.py
++++ b/integration/overlay/wzc_online/protocol.py
+@@ -5,8 +5,9 @@
+ from .wire_prompt import WirePrompt
+ from dataclasses import dataclass, replace
+
+ DEFAULT_SLOTS, GRAPH_SLOTS, WIDTH, VOCAB = 5, 10, 6, 129280
++
+
+
+ def validate_slots(value):
+     if type(value) is not int or not 1 <= value <= GRAPH_SLOTS:
+@@ -93,8 +94,11 @@
+
+
+ import os as _os
+
++# The frozen candidate is separate from the baseline and uses identical launch flags.
++GAPS = _os.getenv("PD_K5_D8_GAPS", "1") == "1"
++
+ _check_prompt = None
+ if _os.getenv("PD_FAST_IDS") == "1":
+     from ._prompt_ids import checked as _check_prompt
+
+@@ -212,8 +216,87 @@
+         self.context = context
+         self.live = {}
+         self.origins = {}
+         self.epochs = [0] * self.capacity
++
++    def release_candidates(self, batch, issued):
++        """Serving #469, further restricted to already spent, unissued owners.
++
++        The prior FIFO entry may still contain empty scheduler placeholders.
++        Keep them in live until that entry has validated on every rank.
++        """
++        finished = batch.finished_req_ids
++        cached = batch.scheduled_cached_reqs
++        if (not issued or batch.scheduled_new_reqs or
++                getattr(batch, "kv_cache_block_copies", None) or
++                not finished <= self.live.keys() or
++                not finished.isdisjoint(batch.num_scheduled_tokens) or
++                any(b is not None and any(b) for b in cached.new_block_ids) or
++                self.pipeline_blocker(batch, terminal=True, drained=True, delivery_only=True) is not None):
++            return None
++        spent = {rid for rid, q in self.live.items() if q.remaining == 0}
++        if (not spent or not finished <= spent or
++                any(not q.ready or self.epochs[q.slot] != q.generation for q in self.live.values())):
++            return None
++        survivors = [self.live[rid] for rid in batch.num_scheduled_tokens if rid not in spent]
++        if (tuple(q.replay_key for q in survivors) != issued or
++                self.defer_blocker(survivors, terminal=True) is not None):
++            return None
++        # Without scheduler confirmation, a spent placeholder stays owned.
++        return tuple(sorted(self.live[rid].key for rid in finished))
++
++    def snapshot_rows(self, batch):
++        """Like V41ModelRunner.prepare_decode, snapshot under the ledger lock.
++
++        No arrival/resume or page mutation is permitted. Only remaining may
++        change on the result lane. The private plan must never publish tokens.
++        """
++        if (not self.live or batch.scheduled_new_reqs or batch.preempted_req_ids
++                or getattr(batch, "kv_cache_block_copies", None)
++                or getattr(batch, "new_block_ids_to_zero", None)
++                or not batch.finished_req_ids <= self.live.keys()
++                or any(not q.ready or not q.allow_lookahead or
++                       self.epochs[q.slot] != q.generation for q in self.live.values())
++                or self.pipeline_blocker(batch, terminal=True, drained=True,
++                                         delivery_only=True) is not None):
++            return None
++        snapshot = Ledger(self.context, self.capacity)
++        snapshot.epochs = self.epochs.copy()
++        snapshot.live = {rid: replace(q) for rid, q in self.live.items()}
++        snapshot._dispatch = self._row_signature(batch)
++        # plan() only pops finished entries from this empty origins map.
++        return snapshot
++
++    @staticmethod
++    def _row_signature(batch):
++        cached = batch.scheduled_cached_reqs
++        return (tuple(batch.num_scheduled_tokens.items()), batch.total_num_scheduled_tokens,
++                frozenset(batch.finished_req_ids), tuple(cached.req_ids),
++                tuple(cached.num_computed_tokens),
++                {k: tuple(v) for k, v in batch.scheduled_spec_decode_tokens.items()},
++                {k: dict(v) for k, v in (getattr(batch, "private_circle_metadata", None) or {}).items()})
++
++    def apply_rows(self, batch, snapshot, poll, rows):
++        """Rebase over the actual accepted counts, never speculative counts."""
++        if (snapshot.epochs != self.epochs or snapshot._dispatch != self._row_signature(batch) or
++                batch.preempted_req_ids or batch.scheduled_new_reqs or
++                getattr(batch, "new_block_ids_to_zero", None) or
++                getattr(batch, "kv_cache_block_copies", None) or
++                self.live.keys() - batch.finished_req_ids != snapshot.live.keys() or
++                any(self.live[rid].replay_key != row.replay_key or
++                    not self.live[rid].ready or
++                    not 0 <= self.live[rid].remaining <= row.remaining
++                    for rid, row in snapshot.live.items())):
++            raise RuntimeError("Stale continuation snapshot")
++        for rid in batch.finished_req_ids:
++            self.origins.pop(rid, None)
++            self.live.pop(rid)
++        for rid in batch.scheduled_cached_reqs.req_ids:
++            dest, src = self.live[rid], snapshot.live[rid]
++            dest.computed = src.computed
++            dest.private = src.private
++            dest.copied_dirty_layout = src.copied_dirty_layout
++        return poll, [self.live[r.rid] for r in rows if self.live[r.rid].remaining]
+
+     def fork_join(self, batch, issued, *, vacant=False):
+         """Only spent generations can leave while the survivors are in flight."""
+         if (not issued or (not batch.finished_req_ids and not vacant) or not batch.scheduled_new_reqs
+@@ -484,12 +567,13 @@
+         self.live[rid] = Request(rid, slot, self.epochs[slot], history,
+                                  blocks if owned else tuple(list(b) for b in blocks), left, computed=computed,
+                                  temperature=origin.temperature, top_p=origin.top_p, seed=origin.seed)
+
+-    def plan(self, batch, staged=None):
+-        for rid in batch.finished_req_ids:
++    def plan(self, batch, staged=None, *, hold_finished=False):
++        finished = set() if hold_finished else batch.finished_req_ids
++        for rid in finished:
+             self.origins.pop(rid, None)
+-        for rid in batch.finished_req_ids | (batch.preempted_req_ids or set()):
++        for rid in finished | (batch.preempted_req_ids or set()):
+             self.live.pop(rid, None)
+         if batch.scheduled_encoder_inputs or getattr(batch, "has_structured_output_requests", False):
+             raise ValueError("Only unstructured text is supported")
+         cached = batch.scheduled_cached_reqs
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -1,659 +1,775 @@
+-"""D-side immutable history descriptors and event-backed read tracking.
+-
+-This adapter expects scheduler-owned full pages. A worker never updates allocator
+-refcounts. The CPU integration harness replays the scheduler's deferred-free fence.
+-"""
+-from dataclasses import dataclass
+-from contextlib import nullcontext
+-from copy import copy
+-import os
+-from threading import Lock
+-
+-import torch
+-from .binding import raw_pages
+-from .route_tables import RoutePlanner
+-
+-LAYERS = (2, 8, 14, 20)
+-EXTRA = frozenset([f"native_{plane}_{n}" for n in LAYERS for plane in ("raw", "history")]
+-                  + ["native_direct_complete", "native_c1a_lookup"])
+-TABLES = tuple(sorted(k for k in EXTRA if not k.startswith("native_raw_")))
+-
+-
+-def check_signature(info):
+-    """Only the four page pools and six input tables belong to this extension."""
+-    from pypto.pypto_core import DataType
+-    from pypto.pypto_core.ir import ParamDirection
+-    if {name for name in info if name.startswith("native_")} != EXTRA:
+-        raise ValueError("Unexpected native graph inputs")
+-    for name in EXTRA:
+-        p = info[name]
+-        raw = name.startswith("native_raw_")
+-        expected = (-1, 58368 if name.endswith("_20") else 65536) if raw else (
+-            (-1, -1) if name.startswith("native_history_") else (-1,))
+-        if (p.direction != ParamDirection.In or p.layout != "ND" or p.is_distributed
+-                or p.dtype != (DataType.UINT8 if raw else DataType.INT32)
+-                or tuple(p.shape) != expected):
+-            raise ValueError(f"Wrong native input signature for {name}")
+-
+-
+-def original_inputs(kernel, values):
+-    if kernel is None:
+-        return values
+-    if not EXTRA <= kernel.inputs:
+-        raise ValueError("Expected the rank graph with all native page inputs")
+-    if values["target_c1a_table"].device.type == "npu" or hasattr(kernel, "info"):
+-        check_signature(kernel.info)
+-    return {k: values[k] for k in kernel.inputs - EXTRA}
+-
+-
+-class TableUpload:
+-    """Fixed host mirrors. One existing stream fence covers all inputs for a wave."""
+-    def __init__(self, values, names):
+-        self.values = values
+-        self.pending = False
+-        self.stream = None
+-        self.host = {}
+-        self.arrays = {}
+-        self.compact_history = os.environ.get("PD_COMPACT_HISTORY", "1") == "1"
+-        self.stage_only = False
+-        device = values["target_c1a_table"].device
+-        if device.type == "npu":
+-            self.stream = torch.npu.current_stream(device)
+-            for key in names:
+-                t = torch.empty_like(values[key], device="cpu", pin_memory=True)
+-                self.host[key] = t
+-                self.arrays[key] = t.numpy()
+-
+-    def check_stream(self):
+-        if self.stream is not None and torch.npu.current_stream() != self.stream:
+-            raise RuntimeError("Native table stream changed")
+-
+-    def copy(self, name, first, end, data):
+-        if self.stage_only:
+-            self.arrays[name][first:end] = data
+-            return
+-        dest = self.values[name][first:end]
+-        if self.stream is None:
+-            dest.copy_(torch.as_tensor(data, dtype=torch.int32, device="cpu"))
+-            return
+-        self.check_stream()
+-        self.arrays[name][first:end] = data
+-        self.pending = True
+-        dest.copy_(self.host[name][first:end], non_blocking=True)
+-
+-    def copy_history(self, name, first, end, padded, complete):
+-        """Pack only live page IDs, still transferring the entire dirty rows.
+-
+-        RoutePlanner supplies one strictly positive ID per complete page and a
+-        zero tail. Zero that tail in the pinned mirror on every change, even
+-        when a live row moves, shrinks or becomes inactive. Never read a prior
+-        occupant's host row or assume it was initialized.
+-        """
+-        if (self.stream is None and not self.stage_only) or not self.compact_history:
+-            return self.copy(name, first, end, padded[first:end])
+-        self.check_stream()
+-        mirror = self.arrays[name]
+-        width = mirror.shape[1]
+-        for row in range(first, end):
+-            n = complete[row]
+-            if not 0 <= n <= width or len(padded[row]) != width:
+-                raise ValueError("Invalid native history row")
+-            if n:
+-                mirror[row, :n] = padded[row][:n]
+-            if n != width:
+-                mirror[row, n:].fill(0)
+-        if not self.stage_only:
+-            self.pending = True
+-            self.values[name][first:end].copy_(self.host[name][first:end], non_blocking=True)
+-
+-    def wait(self, stream):
+-        self.check_stream()
+-        if self.stream is not None and stream != self.stream:
+-            raise RuntimeError("Cannot confirm native upload on another stream")
+-        stream.synchronize()
+-        self.pending = False
+-
+-
+-def _planes(module):
+-    cache = getattr(module, "kv_cache", None)
+-    if isinstance(cache, list) and len(cache) == 1:
+-        cache = cache[0]
+-    return cache if isinstance(cache, (list, tuple)) else (cache,)
+-
+-
+-def _address(t):
+-    storage = t.untyped_storage()
+-    return t.device, t.data_ptr(), t.storage_offset(), storage.data_ptr(), storage.nbytes(), t.shape, t.stride(), t.dtype
+-
+-
+-def pool_views(worker, watches):
+-    """Inspect the actual planes only after the runner has installed its KV pools."""
+-    from v41_kv import _source
+-    modules = worker.vllm_config.compilation_config.static_forward_context
+-    groups = worker.model_runner.kv_cache_config.kv_cache_groups
+-    families = ("compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool")
+-    want = {(f, n) for n in LAYERS for f in families}
+-    found = {}
+-    for group in groups:
+-        for name in group.layer_names:
+-            if _source(name, 0) not in want:
+-                continue
+-            planes = _planes(modules.get(name))
+-            for i, t in enumerate(planes):
+-                k = _source(name, i)
+-                if k not in want or k in found or not torch.is_tensor(t):
+-                    raise ValueError(f"Invalid or duplicate native pool {name}")
+-                found[k] = t
+-            watches.append((modules, name, tuple((t, _address(t)) for t in planes)))
+-    if set(found) != want:
+-        raise ValueError(f"Missing native pool planes: {sorted(want - set(found))}")
+-    views = tuple(raw_pages(*(found[f, n] for f in families)) for n in LAYERS)
+-    for n, t in zip(LAYERS, views, strict=True):
+-        if t.size(1) != (58368 if n == 20 else 65536):
+-            raise ValueError(f"Unexpected row layout for layer {n}")
+-    return views
+-
+-
+-@dataclass(frozen=True, eq=False)
+-class Read:
+-    tracker: object
+-    generation: int
+-    owners: tuple
+-    pages: tuple = ()
+-
+-    def confirm(self):
+-        self.tracker.confirm(self)
+-
+-
+-@dataclass(frozen=True)
+-class Retirement:
+-    owner: tuple | None
+-    generation: int
+-    epoch: int
+-    readers: tuple
+-    retiring: tuple
+-    vacancy: tuple | None = None
+-
+-    def for_vacancy(self, key):
+-        if any(k[1] == key[1] for k in (*self.readers, *self.retiring)):
+-            raise RuntimeError("Vacant slot has a live owner")
+-        return Retirement(None, self.generation, self.epoch, self.readers, self.retiring, key)
+-
+-
+-@dataclass(frozen=True)
+-class Shadow:
+-    generation: int
+-    records: tuple
+-    planner: object
+-    plan: object
+-    done: object
+-    nbytes: int
+-
+-
+-class NativeRoutes:
+-    def __init__(self, values, context, capacity, private_pages, *, upload_factory=None):
+-        device = values["target_c1a_table"].device
+-        if device.type not in ("cpu", "npu", "meta"):
+-            raise ValueError("Unsupported native graph device")
+-        if device.type == "npu" and (upload_factory is not None or torch.npu.current_device() != device.index):
+-            raise RuntimeError("Invalid rank device or upload backend")
+-        self.values = values
+-        self.capacity = capacity
+-        self.context = context
+-        self.lock = Lock()
+-        self.reads = set()
+-        self.private_writer = {}
+-        self.shadow = None
+-        self.back = None
+-        self.import_pages = frozenset()
+-        self.pending = {}
+-        self.protected = {}
+-        self.live = {}
+-        self.active = ()
+-        self.generation = 0
+-        self.epoch = 0
+-        self.failed = False
+-        self.planner = None
+-        self.raw = None
+-        self.watches = []
+-        span = (context + 127) // 128
+-        table_rows = len(values["target_c1a_table"])
+-        if table_rows < capacity or private_pages < capacity * span:
+-            raise ValueError("Insufficient graph capacity")
+-        if device.type == "npu" and (table_rows != 10 or not 1 <= capacity <= table_rows):
+-            raise ValueError("Wrong K5 rank geometry")
+-        for family in ("target_c1a_table", "target_c2a_table"):
+-            t = values[family]
+-            if (t.device != device or t.dtype != torch.int32 or not t.is_contiguous()
+-                    or t.shape != (table_rows, span)):
+-                raise ValueError("A private slot must cover exactly the configured context")
+-        for layer in LAYERS:
+-            values[f"native_history_{layer}"] = torch.zeros((table_rows, span), dtype=torch.int32, device=device)
+-        values["native_direct_complete"] = torch.zeros(table_rows, dtype=torch.int32, device=device)
+-        values["native_c1a_lookup"] = torch.zeros(private_pages, dtype=torch.int32, device=device)
+-        self.upload = (upload_factory or TableUpload)(values, TABLES)
+-
+-    def _check(self):
+-        if self.failed:
+-            raise RuntimeError("Native page use needs a confirmed drain")
+-        if self.upload.pending:
+-            raise RuntimeError("Native table upload pending")
+-
+-    def wait_upload(self, stream):
+-        try:
+-            self.upload.wait(stream)
+-            if self.back is not None and self.shadow is None:
+-                self.back.pending = False
+-        except BaseException:
+-            self.quarantine()
+-            raise
+-
+-    def attach(self, worker, ptrs):
+-        self._check()
+-        if self.raw is not None:
+-            raise RuntimeError("Native pools already attached")
+-        watches = []
+-        raw = pool_views(worker, watches)
+-        if any(t.device != self.values["target_c1a_table"].device for t in raw):
+-            raise ValueError("Native pool and rank must be on the same device")
+-        if len({len(t) for t in raw}) != 1:
+-            raise ValueError("Native slots must share one physical page namespace")
+-        if raw[0].device.type != "meta":
+-            spans = sorted((t.data_ptr(), t.data_ptr() + t.numel()) for t in raw)
+-            if any(end > next_start for (_, end), (next_start, _) in zip(spans, spans[1:])):
+-                raise ValueError("Overlapping native source slots")
+-        self.planner = RoutePlanner(self.context, self.capacity, tuple(len(t) for t in raw))
+-        self.raw = raw
+-        self.watches = watches
+-        for layer, t in zip(LAYERS, raw, strict=True):
+-            self.values[f"native_raw_{layer}"] = t
+-        for name in EXTRA:
+-            t = self.values[name]
+-            ptrs[name] = (t.data_ptr(), t.shape, t.dtype, t.stride())
+-
+-    def verify_aliases(self):
+-        self._check()
+-        for modules, name, saved in self.watches:
+-            current = _planes(modules.get(name))
+-            if len(current) != len(saved) or any(
+-                t is not ref or _address(t) != addr for t, (ref, addr) in zip(current, saved, strict=True)
+-            ):
+-                raise RuntimeError(f"Native pool changed after capture: {name}")
+-
+-    def before_stage(self, owner):
+-        self._check()
+-        if self.raw is None:
+-            raise RuntimeError("Native pools were not attached before recording")
+-        if self.private_writer or self.reads or owner in self.live or owner in self.pending:
+-            raise RuntimeError("Cannot replace an active native allocation")
+-        if any(k[1] == owner[1] or k[0] == owner[0] for k in (*self.pending, *self.live)):
+-            raise RuntimeError("Slot is still owned")
+-
+-    def stage(self, owner, prompt, bindings):
+-        self.before_stage(owner)
+-        if set(bindings) != set(LAYERS):
+-            raise ValueError("Missing source layer")
+-        raw = tuple(bindings[layer][0] for layer in LAYERS)
+-        if any((t.device, t.data_ptr(), t.shape, t.stride(), t.dtype) !=
+-               (r.device, r.data_ptr(), r.shape, r.stride(), r.dtype) for t, r in zip(raw, self.raw, strict=True)):
+-            raise RuntimeError("Raw pool changed during the lifetime of a graph")
+-        full = prompt // 128
+-        if any(bindings[layer][2] != full for layer in LAYERS):
+-            raise ValueError("Invalid full-page boundary")
+-        # Keep full-page aliases for this one import. Never intern across leases.
+-        unique = {}
+-        histories = []
+-        for layer in LAYERS:
+-            ids = bindings[layer][1]
+-            key = id(ids)
+-            if key not in unique:
+-                unique[key] = tuple(ids[:full])
+-            histories.append(unique[key])
+-        history = tuple(histories)
+-        self.epoch += 1
+-        self.pending[owner] = (owner, prompt, history, self.epoch)
+-        self.protected[owner] = frozenset().union(*unique.values())
+-
+-    def check_writes(self, batch):
+-        """The next native poll may zero or copy pages even on a decode-only rank."""
+-        self._check()
+-        zeros = getattr(batch, "new_block_ids_to_zero", None)
+-        copies = getattr(batch, "kv_cache_block_copies", None)
+-        if not zeros and not copies:
+-            return
+-        writes = set(zeros or ())
+-        writes.update(item.dst_block_id for item in copies or ())
+-        with self.lock:
+-            if not self.import_pages.isdisjoint(writes):
+-                raise RuntimeError("Native write conflicts with a pending KV import")
+-            if any(not pages.isdisjoint(writes) for ticket in self.reads for pages in ticket.pages):
+-                raise RuntimeError("Native write conflicts with an outstanding read")
+-        removed = batch.finished_req_ids | (batch.preempted_req_ids or set())
+-        for owner, pages in self.protected.items():
+-            if owner[0] not in removed and not pages.isdisjoint(writes):
+-                raise RuntimeError("Native operation would overwrite borrowed history")
+-
+-    def publish(self, key):
+-        self._check()
+-        if self.private_writer:
+-            raise RuntimeError("Private slot is being reset")
+-        self.live[key] = self.pending.pop(key)
+-
+-    def require_drained(self):
+-        with self.lock:
+-            self._check()
+-            if self.reads or self.private_writer:
+-                raise RuntimeError("Native read still in flight")
+-
+-    def preview_vacancy(self, key, issued):
+-        with self.lock:
+-            self._check()
+-            if (not issued or self.private_writer or self.pending or self.shadow is not None
+-                    or issued != self.active or set(self.live) != set(issued) or len(self.reads) != 1
+-                    or any(k[1] == key[1] or k[0] == key[0] for k in issued)):
+-                return None
+-            ticket, = self.reads
+-            if ticket.generation != self.generation or ticket.owners != issued:
+-                return None
+-            return Retirement(None, self.generation, self.epoch, issued, (), key)
+-
+-    def continuing(self, issued, retiring):
+-        with self.lock:
+-            self._check()
+-            return (self.active == issued and not self.private_writer and not self.pending
+-                    and self.shadow is None and all(k in self.live for k in (*issued, *retiring))
+-                    and not {k[1] for k in issued}.intersection(k[1] for k in retiring)
+-                    and all(t.generation == self.generation and t.owners == issued for t in self.reads))
+-
+-    def release_spent(self, retiring, issued):
+-        # Only the same survivor set can be in flight here. The old result has
+-        # been validated, including its empty entries in scheduler order.
+-        with self.lock:
+-            self._check()
+-            if (self.active != issued or self.pending or self.private_writer or self.shadow is not None
+-                    or any(t.generation != self.generation or t.owners != issued for t in self.reads)
+-                    or any(k not in self.live or any(k[1] == a[1] or k[0] == a[0] for a in issued)
+-                           for k in retiring)):
+-                raise RuntimeError("Stale survivor release")
+-            for key in retiring:
+-                self.live.pop(key)
+-                self.protected.pop(key)
+-
+-    def preview_retirement(self, owner, issued, retiring=None):
+-        # This ticket authorizes private CPU planning only. In particular, it
+-        # never unprotects a shared prefix, changes a GPU table or frees a slot.
+-        with self.lock:
+-            self._check()
+-            if (self.private_writer or not issued or issued != self.active or owner not in self.live
+-                    or self.pending or len(self.reads) != 1
+-                    or any(k[0] == owner[0] or k[1] == owner[1] for k in issued)):
+-                return None
+-            ticket, = self.reads
+-            if (ticket.generation != self.generation or ticket.owners != issued
+-                    or any(k not in self.live for k in issued)):
+-                return None
+-            retired = retiring or (owner,)
+-            if (owner not in retired or set(self.live) != set(retired) | set(issued)
+-                    or len({k[1] for k in (*retired, *issued)}) != len(self.live)):
+-                return None
+-            return Retirement(owner, self.generation, self.epoch, issued, retired)
+-
+-    def reserve_private(self, token, key, source=None):
+-        """Reserve only the retired slot's private bytes. Keep every native lease."""
+-        with self.lock:
+-            self._check()
+-            slot = key[1]
+-            if token.owner is None:
+-                if token.vacancy != key or any(k[1] == slot for k in self.live):
+-                    raise RuntimeError("Previously empty slot was reassigned")
+-            elif key[1:] != (token.owner[1], token.owner[2] + 1):
+-                raise RuntimeError("Stale private slot generation")
+-            if (slot in self.private_writer or self.pending or self.active != token.readers
+-                    or self.generation != token.generation or self.epoch != token.epoch
+-                    or set(self.live) != set(token.retiring) | set(token.readers)
+-                    or any(k[0] == key[0] for k in token.retiring)
+-                    or any(writer[1][0] == key[0] for writer in self.private_writer.values())
+-                    or any(k[0] == key[0] or k[1] == slot for k in self.active)):
+-                raise RuntimeError("Stale private slot reservation")
+-            if len(self.reads) != 1:
+-                return False
+-            ticket, = self.reads
+-            if (ticket.owners != self.active or ticket.generation != self.generation
+-                    or ticket.pages != tuple(self.protected[k] for k in self.active)):
+-                raise RuntimeError("Changed physical readers")
+-            if source is not None:
+-                pages, state, preserved = source
+-                # Only a confirmed cache hit can alias another reader. A new
+-                # receive or its mutable state cannot have overwritten that page.
+-                fresh = frozenset((*pages[preserved:], state))
+-                if any(not fresh.isdisjoint(group) for group in ticket.pages):
+-                    raise RuntimeError("Fresh KV overlaps a live native reader")
+-                self.import_pages = self.import_pages.union(pages, (state,))
+-            self.private_writer[slot] = (token, key)
+-            return True
+-
+-    def finish_private(self, token, key):
+-        with self.lock:
+-            self._check()
+-            writer = self.private_writer.get(key[1])
+-            if (self.reads or not writer or writer[0] is not token
+-                    or writer[1] != key or token.generation != self.generation
+-                    or token.epoch != self.epoch or self.active != token.readers):
+-                raise RuntimeError("Stale private slot completion")
+-            del self.private_writer[key[1]]
+-            if not self.private_writer:
+-                self.import_pages = frozenset()
+-
+-    def confirm_retirement(self, token):
+-        with self.lock:
+-            self._check()
+-            if (self.reads or self.pending or self.active != token.readers
+-                    or self.generation != token.generation or self.epoch != token.epoch
+-                    or set(self.live) != set(token.retiring) | set(token.readers)
+-                    or (token.vacancy is not None and any(k[1] == token.vacancy[1] for k in self.live))):
+-                raise RuntimeError("Retirement changed while preparing a replacement")
+-
+-    def retire(self, key):
+-        with self.lock:
+-            self._check()
+-            if self.reads or self.private_writer:
+-                raise RuntimeError("Native read still in flight")
+-            if key in self.active:
+-                # A retry can publish a new allocation under the same owner.
+-                # A previously prepared launch must never survive retirement.
+-                self.generation += 1
+-                self.active = ()
+-            self.live.pop(key, None)
+-            self.protected.pop(key, None)
+-
+-    def prebind(self, rows):
+-        with self.lock:
+-            self._check()
+-            if self.private_writer:
+-                raise RuntimeError("Private slot is being reset")
+-            if self.raw is None:
+-                raise RuntimeError("Native pools were not attached before recording")
+-            owners = tuple(r.key for r in rows)
+-            if self.reads and owners != self.active:
+-                raise RuntimeError("Cannot change an in-flight native binding")
+-            if any(k not in self.live for k in owners):
+-                raise RuntimeError("History was not published")
+-            return owners
+-
+-    def setup_shadow(self, stream):
+-        """B is scratch. A remains the only address captured by the K5 graphs."""
+-        self._check()
+-        if self.back is not None:
+-            raise RuntimeError("Duplicate native staging bank")
+-        device = self.values["target_c1a_table"].device
+-        if os.environ.get("PD_DIRECT_TABLES") == "1":
+-            # The previous upload fence has released the pinned CPU mirror.
+-            # Fill it while the graph reads A, then issue exactly one H2D per
+-            # interval after the old reader exits. No address change or D2D.
+-            if device.type not in ("cpu", "npu") or not isinstance(self.upload, TableUpload):
+-                raise RuntimeError("Direct tables require a confirmed host mirror")
+-            back = copy(self.upload)
+-            if device.type == "cpu" and not back.host:
+-                back.host = {k: torch.empty_like(self.values[k]) for k in TABLES}
+-                back.arrays = {k: v.numpy() for k, v in back.host.items()}
+-            if any(back.host[k].device.type != "cpu" or back.host[k].shape != self.values[k].shape
+-                   or back.host[k].data_ptr() == self.values[k].data_ptr() for k in TABLES):
+-                raise RuntimeError("Invalid route mirror")
+-            back.stage_only = True
+-            back.values = back.host
+-            back.stream = None
+-            self.back = back
+-            return
+-        if device.type == "npu" and (stream is None or stream == self.upload.stream):
+-            raise RuntimeError("Staging requires a separate stream")
+-        with torch.npu.stream(stream) if stream is not None else nullcontext():
+-            # The graph may have extra padded rows. No patch addresses them.
+-            span = (self.context + 127) // 128
+-            bank = {name: torch.empty_like(self.values[name][:self.capacity * span
+-                    if name == "native_c1a_lookup" else self.capacity]) for name in TABLES}
+-            bank["target_c1a_table"] = self.values["target_c1a_table"]
+-            self.back = TableUpload(bank, TABLES)
+-
+-    @staticmethod
+-    def _upload_plan(upload, plan):
+-        for first, end in plan.row_ranges:
+-            for layer, table in zip(LAYERS, plan.tables, strict=True):
+-                name = f"native_history_{layer}"
+-                if isinstance(upload, TableUpload):
+-                    upload.copy_history(name, first, end, table, plan.complete)
+-                else:
+-                    upload.copy(name, first, end, table[first:end])
+-            upload.copy("native_direct_complete", first, end, plan.complete[first:end])
+-        for first, end in plan.lookup_ranges:
+-            upload.copy("native_c1a_lookup", first, end, plan.lookup_data(first, end))
+-
+-    @staticmethod
+-    def _regions(plan):
+-        for first, end in plan.row_ranges:
+-            for layer in LAYERS:
+-                yield f"native_history_{layer}", first, end
+-            yield "native_direct_complete", first, end
+-        for first, end in plan.lookup_ranges:
+-            yield "native_c1a_lookup", first, end
+-
+-    def prepare_shadow(self, rows, prepared, event):
+-        if self.back is None or event.query():
+-            return None
+-        with self.lock:
+-            self._check()
+-            if self.shadow is not None or self.back.pending or self.pending:
+-                raise RuntimeError("Staging bank still in use")
+-            if not self.reads:
+-                return None
+-            # The planner's rows, slots and clean plan are immutable. Updating
+-            # a shallow fork replaces those attributes only on the fork.
+-            planner = copy(self.planner)
+-            generation, epoch = self.generation, self.epoch
+-            records = []
+-            for req in rows:
+-                if req.bound:
+-                    records.append(self.live[req.key])
+-                    continue
+-                item = prepared.get(req.key)
+-                if item is None:
+-                    return None
+-                epoch += 1
+-                history = tuple(item.bindings[layer][1][:req.computed // 128] for layer in LAYERS)
+-                records.append((req.key, req.computed, history, epoch))
+-        # Do not hold the readback lock across planning or upload.
+-        plan = planner.update(records)
+-        if not plan.republish or event.query():
+-            return None
+-        back = self.back
+-        done = None
+-        with torch.npu.stream(back.stream) if back.stream is not None else nullcontext():
+-            self._upload_plan(back, plan)
+-            if back.stream is not None:
+-                done = torch.npu.Event()
+-                done.record(back.stream)
+-        total = sum(back.values[k][i:j].nbytes for k, i, j in self._regions(plan))
+-        self.shadow = Shadow(generation, tuple(records), planner, plan, done, total)
+-        return self.shadow
+-
+-    def check_staged(self, rows):
+-        """Check all provisional records before publishing even the first owner."""
+-        if self.shadow is not None:
+-            records = tuple(self.live[r.key] if r.bound else self.pending[r.key] for r in rows)
+-            if (self.reads or self.generation != self.shadow.generation or records != self.shadow.records):
+-                raise RuntimeError("Unexpected batch for the staging bank")
+-
+-    def _publish_shadow(self, records):
+-        shadow = self.shadow
+-        if (self.reads or shadow.generation != self.generation or shadow.records != records):
+-            raise RuntimeError("Staged native page table is stale or still in use")
+-        self.upload.check_stream()
+-        if shadow.done is not None:
+-            self.upload.stream.wait_event(shadow.done)
+-        # Only these intervals are initialized. The normal upload fence owns
+-        # both the source (host or device) and A through the last copy.
+-        for name, first, end in self._regions(shadow.plan):
+-            self.values[name][first:end].copy_(self.back.values[name][first:end], non_blocking=True)
+-        self.upload.pending = self.upload.stream is not None
+-        self.planner = shadow.planner
+-        self.shadow = None
+-
+-    def bind(self, owners):
+-        with self.lock:
+-            self._check()
+-            if self.private_writer:
+-                raise RuntimeError("Private slot is being reset")
+-            if self.planner is None:
+-                raise RuntimeError("Native pools were not attached before recording")
+-            try:
+-                if self.shadow is not None:
+-                    self._publish_shadow(tuple(self.live[key] for key in owners))
+-                else:
+-                    plan = self.planner.update(self.live[key] for key in owners)
+-                    if not plan.republish:
+-                        return False
+-                    if self.reads:
+-                        raise RuntimeError("Cannot upload over a live page table")
+-                    self._upload_plan(self.upload, plan)
+-            except BaseException:
+-                self.failed = True
+-                self.planner.invalidate()
+-                raise
+-            self.active = owners
+-            self.generation += 1
+-            return True
+-
+-    def reserve(self, n, generation):
+-        with self.lock:
+-            self._check()
+-            if (self.private_writer or self.shadow is not None
+-                    or n != len(self.active) or self.generation != generation
+-                    or any(k not in self.live for k in self.active)):
+-                raise RuntimeError("Stale replay binding")
+-            # Register before launch. Peer failures can leave no Future to drain.
+-            ticket = Read(self, generation, self.active, tuple(self.protected[k] for k in self.active))
+-            self.reads.add(ticket)
+-            return ticket
+-
+-    def confirm(self, ticket):
+-        with self.lock:
+-            if ticket not in self.reads:
+-                raise RuntimeError("Stale completion event")
+-            self.reads.remove(ticket)
+-
+-    def quarantine(self):
+-        with self.lock:
+-            self.failed = True
+-
+-    def close(self, synchronize):
+-        # Clear nothing until the queue is known idle. Never reuse a closed tracker.
+-        self.quarantine()
+-        synchronize()
+-        with self.lock:
+-            self.reads.clear()
+-            self.private_writer.clear()
+-            self.shadow = self.back = None
+-            self.import_pages = frozenset()
+-            self.pending.clear()
+-            self.protected.clear()
+-            self.live.clear()
+-            self.active = ()
++"""D-side immutable history descriptors and event-backed read tracking.
++
++This adapter expects scheduler-owned full pages. A worker never updates allocator
++refcounts. The CPU integration harness replays the scheduler's deferred-free fence.
++"""
++from dataclasses import dataclass
++from contextlib import nullcontext
++from copy import copy
++import os
++from threading import Lock
++
++import numpy as np
++import torch
++from .binding import raw_pages
++from .route_tables import RoutePlanner
++from .protocol import GAPS
++
++LAYERS = (2, 8, 14, 20)
++EXTRA = frozenset([f"native_{plane}_{n}" for n in LAYERS for plane in ("raw", "history")]
++                  + ["native_direct_complete", "native_c1a_lookup"])
++TABLES = tuple(sorted(k for k in EXTRA if not k.startswith("native_raw_")))
++
++
++def check_signature(info):
++    """Only the four page pools and six input tables belong to this extension."""
++    from pypto.pypto_core import DataType
++    from pypto.pypto_core.ir import ParamDirection
++    if {name for name in info if name.startswith("native_")} != EXTRA:
++        raise ValueError("Unexpected native graph inputs")
++    for name in EXTRA:
++        p = info[name]
++        raw = name.startswith("native_raw_")
++        expected = (-1, 58368 if name.endswith("_20") else 65536) if raw else (
++            (-1, -1) if name.startswith("native_history_") else (-1,))
++        if (p.direction != ParamDirection.In or p.layout != "ND" or p.is_distributed
++                or p.dtype != (DataType.UINT8 if raw else DataType.INT32)
++                or tuple(p.shape) != expected):
++            raise ValueError(f"Wrong native input signature for {name}")
++
++
++def original_inputs(kernel, values):
++    if kernel is None:
++        return values
++    if not EXTRA <= kernel.inputs:
++        raise ValueError("Expected the rank graph with all native page inputs")
++    if values["target_c1a_table"].device.type == "npu" or hasattr(kernel, "info"):
++        check_signature(kernel.info)
++    return {k: values[k] for k in kernel.inputs - EXTRA}
++
++
++def _copy_history_prefix(dest, src, previous, complete, first, end):
++    """One contiguous copy. Keep the zero suffix of the final dirty row.
++
++    The previous committed table, never a speculative host mirror, proves
++    which suffix is zero. Clearing a vacated or shorter row includes its old
++    live prefix. The cold path always initializes the complete table.
++    """
++    count = src.numel()
++    if GAPS and previous and src.is_contiguous() and dest.is_contiguous():
++        width = src.shape[1]
++        tail = max(previous[end - 1], complete[end - 1])
++        if not 0 <= tail <= width:
++            raise RuntimeError("Invalid previous history extent")
++        count = (end - first - 1) * width + tail
++        if count == 0:
++            return
++        dest = dest.view(-1)[:count]
++        src = src.view(-1)[:count]
++    dest.copy_(src, non_blocking=True)
++
++
++class TableUpload:
++    """Fixed host mirrors. One existing stream fence covers all inputs for a wave."""
++    def __init__(self, values, names):
++        self.values = values
++        self.pending = False
++        self.stream = None
++        self.host = {}
++        self.arrays = {}
++        self.compact_history = os.environ.get("PD_COMPACT_HISTORY", "1") == "1"
++        self.stage_only = False
++        # Cache only immutable host page IDs, never a view of a reused DMA buffer.
++        self._history_cache = {} if GAPS and os.environ.get("PD_CACHE_HISTORY_ROWS", "1") == "1" else None
++        device = values["target_c1a_table"].device
++        if device.type == "npu":
++            self.stream = torch.npu.current_stream(device)
++            for key in names:
++                t = torch.empty_like(values[key], device="cpu", pin_memory=True)
++                self.host[key] = t
++                self.arrays[key] = t.numpy()
++
++    def check_stream(self):
++        if self.stream is not None and torch.npu.current_stream() != self.stream:
++            raise RuntimeError("Native table stream changed")
++
++    def copy(self, name, first, end, data):
++        if self.stage_only:
++            self.arrays[name][first:end] = data
++            return
++        dest = self.values[name][first:end]
++        if self.stream is None:
++            dest.copy_(torch.as_tensor(data, dtype=torch.int32, device="cpu"))
++            return
++        self.check_stream()
++        self.arrays[name][first:end] = data
++        self.pending = True
++        dest.copy_(self.host[name][first:end], non_blocking=True)
++
++    def copy_history(self, name, first, end, padded, complete, previous=()):
++        """Pack only live page IDs, still transferring the entire dirty rows.
++
++        RoutePlanner supplies one strictly positive ID per complete page and a
++        zero tail. Zero that tail in the pinned mirror on every change, even
++        when a live row moves, shrinks or becomes inactive. Never read a prior
++        occupant's host row or assume it was initialized.
++        """
++        if (self.stream is None and not self.stage_only) or not self.compact_history:
++            return self.copy(name, first, end, padded[first:end])
++        self.check_stream()
++        mirror = self.arrays[name]
++        width = mirror.shape[1]
++        cache = None
++        if self._history_cache is not None:
++            # The two upload banks share only immutable snapshots. A caller
++            # builds a private dictionary, so abandoned staging costs at most
++            # a cache miss. Neither bank borrows the other bank's pinned rows.
++            prior = self._history_cache.get(name, {})
++            active = {id(pages) for pages in padded}
++            cache = {key: entry for key, entry in prior.items() if key in active}
++        for row in range(first, end):
++            n = complete[row]
++            if not 0 <= n <= width or len(padded[row]) != width:
++                raise ValueError("Invalid native history row")
++            if n:
++                pages = padded[row]
++                if cache is None or type(pages) is not tuple:
++                    mirror[row, :n] = pages[:n]
++                else:
++                    # Keep the tuple alive. A different owner or length cannot
++                    # match by recycled address, slot number or equal prefix.
++                    entry = cache.get(id(pages))
++                    if entry is None or entry[0] is not pages or len(entry[1]) != n:
++                        packed = np.fromiter(pages, dtype=mirror.dtype, count=n)
++                        packed.flags.writeable = False
++                        entry = cache[id(pages)] = (pages, packed)
++                    mirror[row, :n] = entry[1]
++            if n != width:
++                mirror[row, n:].fill(0)
++        if cache is not None:
++            self._history_cache[name] = cache
++        if not self.stage_only:
++            self.pending = True
++            _copy_history_prefix(self.values[name][first:end], self.host[name][first:end],
++                                 previous, complete, first, end)
++
++    def wait(self, stream):
++        self.check_stream()
++        if self.stream is not None and stream != self.stream:
++            raise RuntimeError("Cannot confirm native upload on another stream")
++        stream.synchronize()
++        self.pending = False
++
++
++def _planes(module):
++    cache = getattr(module, "kv_cache", None)
++    if isinstance(cache, list) and len(cache) == 1:
++        cache = cache[0]
++    return cache if isinstance(cache, (list, tuple)) else (cache,)
++
++
++def _address(t):
++    storage = t.untyped_storage()
++    return t.device, t.data_ptr(), t.storage_offset(), storage.data_ptr(), storage.nbytes(), t.shape, t.stride(), t.dtype
++
++
++def pool_views(worker, watches):
++    """Inspect the actual planes only after the runner has installed its KV pools."""
++    from v41_kv import _source
++    modules = worker.vllm_config.compilation_config.static_forward_context
++    groups = worker.model_runner.kv_cache_config.kv_cache_groups
++    families = ("compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool")
++    want = {(f, n) for n in LAYERS for f in families}
++    found = {}
++    for group in groups:
++        for name in group.layer_names:
++            if _source(name, 0) not in want:
++                continue
++            planes = _planes(modules.get(name))
++            for i, t in enumerate(planes):
++                k = _source(name, i)
++                if k not in want or k in found or not torch.is_tensor(t):
++                    raise ValueError(f"Invalid or duplicate native pool {name}")
++                found[k] = t
++            watches.append((modules, name, tuple((t, _address(t)) for t in planes)))
++    if set(found) != want:
++        raise ValueError(f"Missing native pool planes: {sorted(want - set(found))}")
++    views = tuple(raw_pages(*(found[f, n] for f in families)) for n in LAYERS)
++    for n, t in zip(LAYERS, views, strict=True):
++        if t.size(1) != (58368 if n == 20 else 65536):
++            raise ValueError(f"Unexpected row layout for layer {n}")
++    return views
++
++
++@dataclass(frozen=True, eq=False)
++class Read:
++    tracker: object
++    generation: int
++    owners: tuple
++    pages: tuple = ()
++
++    def confirm(self):
++        self.tracker.confirm(self)
++
++
++@dataclass(frozen=True)
++class Retirement:
++    owner: tuple | None
++    generation: int
++    epoch: int
++    readers: tuple
++    retiring: tuple
++    vacancy: tuple | None = None
++
++    def for_vacancy(self, key):
++        if any(k[1] == key[1] for k in (*self.readers, *self.retiring)):
++            raise RuntimeError("Vacant slot has a live owner")
++        return Retirement(None, self.generation, self.epoch, self.readers, self.retiring, key)
++
++
++@dataclass(frozen=True)
++class Shadow:
++    generation: int
++    records: tuple
++    planner: object
++    plan: object
++    done: object
++    nbytes: int
++
++
++class NativeRoutes:
++    def __init__(self, values, context, capacity, private_pages, *, upload_factory=None):
++        device = values["target_c1a_table"].device
++        if device.type not in ("cpu", "npu", "meta"):
++            raise ValueError("Unsupported native graph device")
++        if device.type == "npu" and (upload_factory is not None or torch.npu.current_device() != device.index):
++            raise RuntimeError("Invalid rank device or upload backend")
++        self.values = values
++        self.capacity = capacity
++        self.context = context
++        self.lock = Lock()
++        self.reads = set()
++        self.private_writer = {}
++        self.shadow = None
++        self.back = None
++        self.import_pages = frozenset()
++        self.pending = {}
++        self.protected = {}
++        self.live = {}
++        self.active = ()
++        self.generation = 0
++        self.epoch = 0
++        self.failed = False
++        self.planner = None
++        self.raw = None
++        self.watches = []
++        span = (context + 127) // 128
++        table_rows = len(values["target_c1a_table"])
++        if table_rows < capacity or private_pages < capacity * span:
++            raise ValueError("Insufficient graph capacity")
++        if device.type == "npu" and (table_rows != 10 or not 1 <= capacity <= table_rows):
++            raise ValueError("Wrong K5 rank geometry")
++        for family in ("target_c1a_table", "target_c2a_table"):
++            t = values[family]
++            if (t.device != device or t.dtype != torch.int32 or not t.is_contiguous()
++                    or t.shape != (table_rows, span)):
++                raise ValueError("A private slot must cover exactly the configured context")
++        for layer in LAYERS:
++            values[f"native_history_{layer}"] = torch.zeros((table_rows, span), dtype=torch.int32, device=device)
++        values["native_direct_complete"] = torch.zeros(table_rows, dtype=torch.int32, device=device)
++        values["native_c1a_lookup"] = torch.zeros(private_pages, dtype=torch.int32, device=device)
++        self.upload = (upload_factory or TableUpload)(values, TABLES)
++
++    def _check(self):
++        if self.failed:
++            raise RuntimeError("Native page use needs a confirmed drain")
++        if self.upload.pending:
++            raise RuntimeError("Native table upload pending")
++
++    def wait_upload(self, stream):
++        try:
++            self.upload.wait(stream)
++            if self.back is not None and self.shadow is None:
++                self.back.pending = False
++        except BaseException:
++            self.quarantine()
++            raise
++
++    def attach(self, worker, ptrs):
++        self._check()
++        if self.raw is not None:
++            raise RuntimeError("Native pools already attached")
++        watches = []
++        raw = pool_views(worker, watches)
++        if any(t.device != self.values["target_c1a_table"].device for t in raw):
++            raise ValueError("Native pool and rank must be on the same device")
++        if len({len(t) for t in raw}) != 1:
++            raise ValueError("Native slots must share one physical page namespace")
++        if raw[0].device.type != "meta":
++            spans = sorted((t.data_ptr(), t.data_ptr() + t.numel()) for t in raw)
++            if any(end > next_start for (_, end), (next_start, _) in zip(spans, spans[1:])):
++                raise ValueError("Overlapping native source slots")
++        self.planner = RoutePlanner(self.context, self.capacity, tuple(len(t) for t in raw))
++        self.raw = raw
++        self.watches = watches
++        for layer, t in zip(LAYERS, raw, strict=True):
++            self.values[f"native_raw_{layer}"] = t
++        for name in EXTRA:
++            t = self.values[name]
++            ptrs[name] = (t.data_ptr(), t.shape, t.dtype, t.stride())
++
++    def verify_aliases(self):
++        self._check()
++        for modules, name, saved in self.watches:
++            current = _planes(modules.get(name))
++            if len(current) != len(saved) or any(
++                t is not ref or _address(t) != addr for t, (ref, addr) in zip(current, saved, strict=True)
++            ):
++                raise RuntimeError(f"Native pool changed after capture: {name}")
++
++    def before_stage(self, owner):
++        self._check()
++        if self.raw is None:
++            raise RuntimeError("Native pools were not attached before recording")
++        if self.private_writer or self.reads or owner in self.live or owner in self.pending:
++            raise RuntimeError("Cannot replace an active native allocation")
++        if any(k[1] == owner[1] or k[0] == owner[0] for k in (*self.pending, *self.live)):
++            raise RuntimeError("Slot is still owned")
++
++    def stage(self, owner, prompt, bindings):
++        self.before_stage(owner)
++        if set(bindings) != set(LAYERS):
++            raise ValueError("Missing source layer")
++        raw = tuple(bindings[layer][0] for layer in LAYERS)
++        if any((t.device, t.data_ptr(), t.shape, t.stride(), t.dtype) !=
++               (r.device, r.data_ptr(), r.shape, r.stride(), r.dtype) for t, r in zip(raw, self.raw, strict=True)):
++            raise RuntimeError("Raw pool changed during the lifetime of a graph")
++        full = prompt // 128
++        if any(bindings[layer][2] != full for layer in LAYERS):
++            raise ValueError("Invalid full-page boundary")
++        # Keep full-page aliases for this one import. Never intern across leases.
++        unique = {}
++        histories = []
++        for layer in LAYERS:
++            ids = bindings[layer][1]
++            key = id(ids)
++            if key not in unique:
++                unique[key] = tuple(ids[:full])
++            histories.append(unique[key])
++        history = tuple(histories)
++        self.epoch += 1
++        self.pending[owner] = (owner, prompt, history, self.epoch)
++        self.protected[owner] = frozenset().union(*unique.values())
++
++    def check_writes(self, batch):
++        """The next native poll may zero or copy pages even on a decode-only rank."""
++        self._check()
++        zeros = getattr(batch, "new_block_ids_to_zero", None)
++        copies = getattr(batch, "kv_cache_block_copies", None)
++        if not zeros and not copies:
++            return
++        writes = set(zeros or ())
++        writes.update(item.dst_block_id for item in copies or ())
++        with self.lock:
++            if not self.import_pages.isdisjoint(writes):
++                raise RuntimeError("Native write conflicts with a pending KV import")
++            if any(not pages.isdisjoint(writes) for ticket in self.reads for pages in ticket.pages):
++                raise RuntimeError("Native write conflicts with an outstanding read")
++        removed = batch.finished_req_ids | (batch.preempted_req_ids or set())
++        for owner, pages in self.protected.items():
++            if owner[0] not in removed and not pages.isdisjoint(writes):
++                raise RuntimeError("Native operation would overwrite borrowed history")
++
++    def publish(self, key):
++        self._check()
++        if self.private_writer:
++            raise RuntimeError("Private slot is being reset")
++        self.live[key] = self.pending.pop(key)
++
++    def require_drained(self):
++        with self.lock:
++            self._check()
++            if self.reads or self.private_writer:
++                raise RuntimeError("Native read still in flight")
++
++    def preview_vacancy(self, key, issued):
++        with self.lock:
++            self._check()
++            if (not issued or self.private_writer or self.pending or self.shadow is not None
++                    or issued != self.active or set(self.live) != set(issued) or len(self.reads) != 1
++                    or any(k[1] == key[1] or k[0] == key[0] for k in issued)):
++                return None
++            ticket, = self.reads
++            if ticket.generation != self.generation or ticket.owners != issued:
++                return None
++            return Retirement(None, self.generation, self.epoch, issued, (), key)
++
++    def continuing(self, issued, retiring):
++        with self.lock:
++            self._check()
++            return (self.active == issued and not self.private_writer and not self.pending
++                    and self.shadow is None and all(k in self.live for k in (*issued, *retiring))
++                    and not {k[1] for k in issued}.intersection(k[1] for k in retiring)
++                    and all(t.generation == self.generation and t.owners == issued for t in self.reads))
++
++    def can_defer_finished_release(self, issued, retiring):
++        """Serving #469, specialized to the single local native page namespace.
++
++        The ledger rejects ALL incoming pages. Reject even shared read-only
++        prefixes here (a conservative restriction relative to upstream).
++        """
++        with self.lock:
++            self._check()
++            if (self.active != issued or self.private_writer or self.pending
++                    or self.shadow is not None or self.import_pages
++                    or set(self.live) != set(issued).union(retiring)
++                    or any(k not in self.protected for k in (*issued, *retiring))
++                    or len({k[1] for k in (*issued, *retiring)}) != len(self.live)
++                    or not self.reads):
++                return False
++            finished_pages = set().union(*(self.protected[k] for k in retiring))
++            readers = tuple(self.protected[k] for k in issued)
++            return (all(finished_pages.isdisjoint(pages) for pages in readers)
++                    and all(t.generation == self.generation and t.owners == issued
++                            and t.pages == readers for t in self.reads))
++
++    def preview_rows(self, rows, event):
++        """Stage a prospective exit on the CPU only. Never alter A or leases."""
++        if self.back is None or not self.back.stage_only or event is None or event.query():
++            return None
++        owners = tuple(q.key for q in rows)
++        with self.lock:
++            self._check()
++            if (not self.reads or self.private_writer or self.pending or self.back.pending
++                    or self.shadow is not None or self.active == owners or self.planner is None
++                    or any(k not in self.live for k in owners)):
++                return None
++            current, epoch = self.planner, self.epoch
++            records = tuple(self.live[k] for k in owners)
++        staged = copy(current)
++        plan = staged.update(records)
++        if not plan.republish or event.query():
++            return None
++        self._upload_plan(self.back, plan)
++        size = sum(self.back.values[k][i:j].nbytes for k, i, j in self._regions(plan))
++        return current, epoch, Shadow(self.generation, records, staged, plan, None, size)
++
++    def accept_rows(self, prepared, rows):
++        """Retiring an active owner may invalidate just the old generation.
++
++        No writer or reader can intervene. Discard speculation on any mismatch.
++        The normal bind path still owns H2D and the upload fence.
++        """
++        current, epoch, shadow = prepared
++        with self.lock:
++            self._check()
++            if (self.reads or self.private_writer or self.pending or self.shadow is not None
++                    or self.planner is not current or self.epoch != epoch
++                    or self.generation not in (shadow.generation, shadow.generation + 1)
++                    or len(rows) != len(shadow.records)
++                    or any(self.live.get(q.key) is not rec
++                           for q, rec in zip(rows, shadow.records, strict=True))):
++                return False
++            self.shadow = Shadow(self.generation, shadow.records, shadow.planner,
++                                 shadow.plan, None, shadow.nbytes)
++            return True
++
++    def release_spent(self, retiring, issued):
++        # Only the same survivor set can be in flight here. The old result has
++        # been validated, including its empty entries in scheduler order.
++        with self.lock:
++            self._check()
++            if (self.active != issued or self.pending or self.private_writer or self.shadow is not None
++                    or any(t.generation != self.generation or t.owners != issued for t in self.reads)
++                    or any(k not in self.live or any(k[1] == a[1] or k[0] == a[0] for a in issued)
++                           for k in retiring)):
++                raise RuntimeError("Stale survivor release")
++            for key in retiring:
++                self.live.pop(key)
++                self.protected.pop(key)
++
++    def preview_retirement(self, owner, issued, retiring=None):
++        # This ticket authorizes private CPU planning only. In particular, it
++        # never unprotects a shared prefix, changes a GPU table or frees a slot.
++        with self.lock:
++            self._check()
++            if (self.private_writer or not issued or issued != self.active or owner not in self.live
++                    or self.pending or len(self.reads) != 1
++                    or any(k[0] == owner[0] or k[1] == owner[1] for k in issued)):
++                return None
++            ticket, = self.reads
++            if (ticket.generation != self.generation or ticket.owners != issued
++                    or any(k not in self.live for k in issued)):
++                return None
++            retired = retiring or (owner,)
++            if (owner not in retired or set(self.live) != set(retired) | set(issued)
++                    or len({k[1] for k in (*retired, *issued)}) != len(self.live)):
++                return None
++            return Retirement(owner, self.generation, self.epoch, issued, retired)
++
++    def reserve_private(self, token, key, source=None):
++        """Reserve only the retired slot's private bytes. Keep every native lease."""
++        with self.lock:
++            self._check()
++            slot = key[1]
++            if token.owner is None:
++                if token.vacancy != key or any(k[1] == slot for k in self.live):
++                    raise RuntimeError("Previously empty slot was reassigned")
++            elif key[1:] != (token.owner[1], token.owner[2] + 1):
++                raise RuntimeError("Stale private slot generation")
++            if (slot in self.private_writer or self.pending or self.active != token.readers
++                    or self.generation != token.generation or self.epoch != token.epoch
++                    or set(self.live) != set(token.retiring) | set(token.readers)
++                    or any(k[0] == key[0] for k in token.retiring)
++                    or any(writer[1][0] == key[0] for writer in self.private_writer.values())
++                    or any(k[0] == key[0] or k[1] == slot for k in self.active)):
++                raise RuntimeError("Stale private slot reservation")
++            if len(self.reads) != 1:
++                return False
++            ticket, = self.reads
++            if (ticket.owners != self.active or ticket.generation != self.generation
++                    or ticket.pages != tuple(self.protected[k] for k in self.active)):
++                raise RuntimeError("Changed physical readers")
++            if source is not None:
++                pages, state, preserved = source
++                # Only a confirmed cache hit can alias another reader. A new
++                # receive or its mutable state cannot have overwritten that page.
++                fresh = frozenset((*pages[preserved:], state))
++                if any(not fresh.isdisjoint(group) for group in ticket.pages):
++                    raise RuntimeError("Fresh KV overlaps a live native reader")
++                self.import_pages = self.import_pages.union(pages, (state,))
++            self.private_writer[slot] = (token, key)
++            return True
++
++    def finish_private(self, token, key):
++        with self.lock:
++            self._check()
++            writer = self.private_writer.get(key[1])
++            if (self.reads or not writer or writer[0] is not token
++                    or writer[1] != key or token.generation != self.generation
++                    or token.epoch != self.epoch or self.active != token.readers):
++                raise RuntimeError("Stale private slot completion")
++            del self.private_writer[key[1]]
++            if not self.private_writer:
++                self.import_pages = frozenset()
++
++    def confirm_retirement(self, token):
++        with self.lock:
++            self._check()
++            if (self.reads or self.pending or self.active != token.readers
++                    or self.generation != token.generation or self.epoch != token.epoch
++                    or set(self.live) != set(token.retiring) | set(token.readers)
++                    or (token.vacancy is not None and any(k[1] == token.vacancy[1] for k in self.live))):
++                raise RuntimeError("Retirement changed while preparing a replacement")
++
++    def retire(self, key):
++        with self.lock:
++            self._check()
++            if self.reads or self.private_writer:
++                raise RuntimeError("Native read still in flight")
++            if key in self.active:
++                # A retry can publish a new allocation under the same owner.
++                # A previously prepared launch must never survive retirement.
++                self.generation += 1
++                self.active = ()
++            self.live.pop(key, None)
++            self.protected.pop(key, None)
++
++    def prebind(self, rows):
++        with self.lock:
++            self._check()
++            if self.private_writer:
++                raise RuntimeError("Private slot is being reset")
++            if self.raw is None:
++                raise RuntimeError("Native pools were not attached before recording")
++            owners = tuple(r.key for r in rows)
++            if self.reads and owners != self.active:
++                raise RuntimeError("Cannot change an in-flight native binding")
++            if any(k not in self.live for k in owners):
++                raise RuntimeError("History was not published")
++            return owners
++
++    def setup_shadow(self, stream):
++        """B is scratch. A remains the only address captured by the K5 graphs."""
++        self._check()
++        if self.back is not None:
++            raise RuntimeError("Duplicate native staging bank")
++        device = self.values["target_c1a_table"].device
++        if os.environ.get("PD_DIRECT_TABLES") == "1":
++            # The previous upload fence has released the pinned CPU mirror.
++            # Fill it while the graph reads A, then issue exactly one H2D per
++            # interval after the old reader exits. No address change or D2D.
++            if device.type not in ("cpu", "npu") or not isinstance(self.upload, TableUpload):
++                raise RuntimeError("Direct tables require a confirmed host mirror")
++            back = copy(self.upload)
++            if device.type == "cpu" and not back.host:
++                back.host = {k: torch.empty_like(self.values[k]) for k in TABLES}
++                back.arrays = {k: v.numpy() for k, v in back.host.items()}
++            if any(back.host[k].device.type != "cpu" or back.host[k].shape != self.values[k].shape
++                   or back.host[k].data_ptr() == self.values[k].data_ptr() for k in TABLES):
++                raise RuntimeError("Invalid route mirror")
++            back.stage_only = True
++            back.values = back.host
++            back.stream = None
++            self.back = back
++            return
++        if device.type == "npu" and (stream is None or stream == self.upload.stream):
++            raise RuntimeError("Staging requires a separate stream")
++        with torch.npu.stream(stream) if stream is not None else nullcontext():
++            # The graph may have extra padded rows. No patch addresses them.
++            span = (self.context + 127) // 128
++            bank = {name: torch.empty_like(self.values[name][:self.capacity * span
++                    if name == "native_c1a_lookup" else self.capacity]) for name in TABLES}
++            bank["target_c1a_table"] = self.values["target_c1a_table"]
++            self.back = TableUpload(bank, TABLES)
++            if isinstance(self.upload, TableUpload):
++                self.back._history_cache = self.upload._history_cache
++
++    @staticmethod
++    def _upload_plan(upload, plan):
++        for first, end in plan.row_ranges:
++            for layer, table in zip(LAYERS, plan.tables, strict=True):
++                name = f"native_history_{layer}"
++                if isinstance(upload, TableUpload):
++                    upload.copy_history(name, first, end, table, plan.complete, plan.previous_complete)
++                else:
++                    upload.copy(name, first, end, table[first:end])
++            upload.copy("native_direct_complete", first, end, plan.complete[first:end])
++        for first, end in plan.lookup_ranges:
++            upload.copy("native_c1a_lookup", first, end, plan.lookup_data(first, end))
++
++    @staticmethod
++    def _regions(plan):
++        for first, end in plan.row_ranges:
++            for layer in LAYERS:
++                yield f"native_history_{layer}", first, end
++            yield "native_direct_complete", first, end
++        for first, end in plan.lookup_ranges:
++            yield "native_c1a_lookup", first, end
++
++    def prepare_shadow(self, rows, prepared, event):
++        if self.back is None or event.query():
++            return None
++        with self.lock:
++            self._check()
++            if self.shadow is not None or self.back.pending or self.pending:
++                raise RuntimeError("Staging bank still in use")
++            if not self.reads:
++                return None
++            # The planner's rows, slots and clean plan are immutable. Updating
++            # a shallow fork replaces those attributes only on the fork.
++            planner = copy(self.planner)
++            generation, epoch = self.generation, self.epoch
++            records = []
++            for req in rows:
++                if req.bound:
++                    records.append(self.live[req.key])
++                    continue
++                item = prepared.get(req.key)
++                if item is None:
++                    return None
++                epoch += 1
++                history = tuple(item.bindings[layer][1][:req.computed // 128] for layer in LAYERS)
++                records.append((req.key, req.computed, history, epoch))
++        # Do not hold the readback lock across planning or upload.
++        plan = planner.update(records)
++        if not plan.republish or event.query():
++            return None
++        back = self.back
++        done = None
++        with torch.npu.stream(back.stream) if back.stream is not None else nullcontext():
++            self._upload_plan(back, plan)
++            if back.stream is not None:
++                done = torch.npu.Event()
++                done.record(back.stream)
++        total = sum(back.values[k][i:j].nbytes for k, i, j in self._regions(plan))
++        self.shadow = Shadow(generation, tuple(records), planner, plan, done, total)
++        return self.shadow
++
++    def check_staged(self, rows):
++        """Check all provisional records before publishing even the first owner."""
++        if self.shadow is not None:
++            records = tuple(self.live[r.key] if r.bound else self.pending[r.key] for r in rows)
++            if (self.reads or self.generation != self.shadow.generation or records != self.shadow.records):
++                raise RuntimeError("Unexpected batch for the staging bank")
++
++    def _publish_shadow(self, records):
++        shadow = self.shadow
++        if (self.reads or shadow.generation != self.generation or shadow.records != records):
++            raise RuntimeError("Staged native page table is stale or still in use")
++        self.upload.check_stream()
++        if shadow.done is not None:
++            self.upload.stream.wait_event(shadow.done)
++        # Only these intervals are initialized. The normal upload fence owns
++        # both the source (host or device) and A through the last copy.
++        for name, first, end in self._regions(shadow.plan):
++            dest, src = self.values[name][first:end], self.back.values[name][first:end]
++            if self.back.stage_only and name.startswith("native_history_"):
++                _copy_history_prefix(dest, src, shadow.plan.previous_complete,
++                                     shadow.plan.complete, first, end)
++            else:
++                dest.copy_(src, non_blocking=True)
++        self.upload.pending = self.upload.stream is not None
++        self.planner = shadow.planner
++        self.shadow = None
++
++    def bind(self, owners):
++        with self.lock:
++            self._check()
++            if self.private_writer:
++                raise RuntimeError("Private slot is being reset")
++            if self.planner is None:
++                raise RuntimeError("Native pools were not attached before recording")
++            try:
++                if self.shadow is not None:
++                    self._publish_shadow(tuple(self.live[key] for key in owners))
++                else:
++                    plan = self.planner.update(self.live[key] for key in owners)
++                    if not plan.republish:
++                        return False
++                    if self.reads:
++                        raise RuntimeError("Cannot upload over a live page table")
++                    self._upload_plan(self.upload, plan)
++            except BaseException:
++                self.failed = True
++                self.planner.invalidate()
++                raise
++            self.active = owners
++            self.generation += 1
++            return True
++
++    def reserve(self, n, generation):
++        with self.lock:
++            self._check()
++            if (self.private_writer or self.shadow is not None
++                    or n != len(self.active) or self.generation != generation
++                    or any(k not in self.live for k in self.active)):
++                raise RuntimeError("Stale replay binding")
++            # Register before launch. Peer failures can leave no Future to drain.
++            ticket = Read(self, generation, self.active, tuple(self.protected[k] for k in self.active))
++            self.reads.add(ticket)
++            return ticket
++
++    def confirm(self, ticket):
++        with self.lock:
++            if ticket not in self.reads:
++                raise RuntimeError("Stale completion event")
++            self.reads.remove(ticket)
++
++    def quarantine(self):
++        with self.lock:
++            self.failed = True
++
++    def close(self, synchronize):
++        # Clear nothing until the queue is known idle. Never reuse a closed tracker.
++        self.quarantine()
++        synchronize()
++        with self.lock:
++            self.reads.clear()
++            self.private_writer.clear()
++            self.shadow = self.back = None
++            self.import_pages = frozenset()
++            self.pending.clear()
++            self.protected.clear()
++            self.live.clear()
++            self.active = ()
+--- a/integration/overlay/wzc_online/route_tables.py
++++ b/integration/overlay/wzc_online/route_tables.py
+@@ -16,8 +16,10 @@
+     lookup_rows: tuple[Pages, ...]  # Physical slot order, zero selects private.
+     row_ranges: Ranges
+     lookup_ranges: Ranges
+     republish: bool
++    # Empty on first upload or after invalidate(): padding is uninitialized.
++    previous_complete: tuple[int, ...] = ()
+
+     def lookup_data(self, first, end):
+         """Return only the native C1A IDs needed for one coalesced upload."""
+         width = len(self.lookup_rows[0])
+@@ -166,8 +168,10 @@
+                                       self.span)
+         tables = tuple(tuple(item.padded[k] for item in ordered) for k in range(4))
+         complete = tuple(item.prompt // 128 for item in ordered)
+         lookup_rows = tuple(item.padded[3] for item in slots)
+-        plan = RoutePlan(tables, complete, lookup_rows, row_ranges, lookup_ranges, republish=True)
++        prior = self._clean.complete if self._clean is not None else ()
++        plan = RoutePlan(tables, complete, lookup_rows, row_ranges, lookup_ranges,
++                         republish=True, previous_complete=prior)
+         self._clean = replace(plan, row_ranges=(), lookup_ranges=(), republish=False)
+         self._slots, self._rows = tuple(slots), tuple(ordered)
+         return plan
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -1,577 +1,590 @@
+-"""Fixed addresses, dynamic row -> slot mapping. Only live rows are published."""
+-import time
+-import json
+-import os
+-from .packed_prefix import FIELD, PackedHistory
+-from dataclasses import replace
+-from itertools import zip_longest
+-from pathlib import Path
+-
+-import torch
+-
+-from .kv import producers
+-from .transfer_four import DirectInputs, FAMILIES, PrivateReset, transfer
+-from .worker_routes import NativeRoutes, original_inputs
+-from .protocol import DEFAULT_SLOTS, VOCAB, WIDTH, validate_slots
+-
+-# Signed one-shot marker in the existing K5 ABI. The drafter only assigns
+-# owners at count == 0. prepare/accept clamp negatives to zero, accept
+-# advances anchor + committed by one and clears the marker on the device.
+-FIRST_TARGET_ONLY = -1
+-
+-# The K5 graph uses the same neutral values for greedy requests and inactive rows.
+-_SAMPLING = {
+-    "sampling_temperatures": (torch.float32, 1e-5),
+-    "sampling_top_ps": (torch.float32, 1.0),
+-    "sampling_seeds": (torch.int64, 0),
+-}
+-_LONG_TABLES = ("target_c1a_table", "target_c2a_table")
+-_SLOT_TABLES = ("slot_ids", "state_block_table", "target_window_table", "draft_table", *_LONG_TABLES)
+-_NEUTRAL = tuple(default for _, default in _SAMPLING.values())
+-_EMPTY = ((None, -1, -1), None)
+-
+-
+-def reserve(checkpoint, rank, device, context, capacity=DEFAULT_SLOTS):
+-    validate_slots(capacity)
+-    import decode_fwd as abi
+-    from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
+-    from pypto_serving.model.deepseek_v41.dspark_resources import DSparkResourceLayout, allocate_dspark_host_resources
+-    from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
+-    from pypto_serving.model.deepseek_v41.weight_loader import plan_layers
+-    from rope_tables import prepare_decode_rope_tables
+-
+-    if not 384 <= context <= 1048576:
+-        raise ValueError("Need three rolling pages and at most 1M positions")
+-    layers = plan_layers(json.loads((Path(checkpoint) / "config.json").read_text()))
+-    groups = build_cache_groups(layers, context, dp_size=8, request_slots=capacity)
+-    plan = plan_decode_cache_pools(layers, groups, max_seq_len=context, request_slots=capacity,
+-                                   primary_num_blocks=groups[0].max_blocks_per_seq * capacity,
+-                                   abi=abi, max_prefill_tokens=min(context, 384))
+-    layout = DSparkResourceLayout(8, context, vocab_size=VOCAB)
+-    resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
+-    step = resources.decode_slot(0)
+-    values = {name: t[rank].clone().to(device) for name, t in step.workspace.items()}
+-    for name in layout.state_shapes:
+-        values[name] = resources.state[name][rank].clone().to(device)
+-    for name, t in step.cache_tables.items():
+-        values[name + "_table"] = t[rank].clone().to(device)
+-    values["c2a_index_block_table"] = values["target_c2a_table"]
+-    values["c1a_index_block_table"] = values["target_c1a_table"]
+-    values["qkv_rope_tables"] = prepare_decode_rope_tables(context).to(device)
+-    values["draft_rope_table"] = values["qkv_rope_tables"][0]
+-    values["sample_logits_buf"] = torch.empty((64, VOCAB), dtype=torch.float32, device=device)
+-    values["rank"] = rank
+-    values["local_moe_tokens"] = values["attention_count"] = 0
+-    values["draft_window_cache"] = torch.zeros((3, 48, 128, 1, 528), device=device, dtype=torch.uint8)
+-    for spec in plan.buffers:
+-        dtype = torch.uint8 if spec.dtype == torch.float8_e8m0fnu else spec.dtype
+-        values[spec.name] = torch.zeros(spec.shape[1:], dtype=dtype, device=device).view(spec.dtype)
+-    return values, resources, plan, layers
+-
+-
+-class PendingImport:
+-    """One private conversion. Do not publish native bindings or a validation hit yet."""
+-
+-    @staticmethod
+-    def source(req):
+-        packet = req.private or {}
+-        receipt = packet.get("pd_ready_import")
+-        if receipt is None:
+-            return None
+-        rid, n, handle, pages, state, ring, kept = receipt
+-        pages, ring = tuple(pages), tuple(ring)
+-        if (rid != req.rid or type(n) is not int or n != req.computed or n <= 0
+-                or len(req.prompt) != n + 1 or req.bound or packet.get("confirmed_length") != n
+-                or packet.get("bounded_replay_length") != 0 or packet.get("draft_write_start") != n
+-                or type(handle) is not int or packet.get("allocation_handle") != handle
+-                or type(kept) is not int or not 0 <= kept < len(pages)
+-                or len(req.blocks) != 4 or len(pages) != (n + 127) // 128
+-                or tuple(req.blocks[0][:len(pages)]) != pages or tuple(req.blocks[1][:1]) != (state,)
+-                or type(state) is not int or state <= 0 or state in pages):
+-            raise RuntimeError("Mismatched D import receipt")
+-        width = packet["blocks_per_allocation"]
+-        required = {1 + handle * width + j % width
+-                    for j in range(max(0, n-128)//128, len(pages))}
+-        if not required.issubset(ring):
+-            return None
+-        return pages, state, kept
+-
+-    @staticmethod
+-    def check_batch(rows):
+-        """Two arrivals can share confirmed history, never state, tails or rings."""
+-        shared, exclusive, rings, unknown = set(), set(), set(), set()
+-        for req in rows:
+-            proof = PendingImport.source(req)
+-            packet = req.private or {}
+-            if proof is None:
+-                if len(req.blocks) != 4 or not req.blocks[1] or "allocation_handle" not in packet:
+-                    return False
+-                pages, state = req.blocks[0][:(req.computed + 127)//128], req.blocks[1][0]
+-                if unknown.intersection(pages) or shared.intersection(pages):
+-                    return False
+-                unknown.update(pages)
+-                kept = 0
+-            else:
+-                pages, state, kept = proof
+-                if unknown.intersection(pages):
+-                    return False
+-            handle = packet["allocation_handle"]
+-            fresh = set(pages[kept:]) | {state}
+-            if (handle in rings or state in pages or not exclusive.isdisjoint(pages)
+-                    or not fresh.isdisjoint(shared) or not fresh.isdisjoint(exclusive)):
+-                raise RuntimeError("Batch imports share a mutable page or ring")
+-            shared.update(pages[:kept])
+-            exclusive.update(fresh)
+-            rings.add(handle)
+-        return True
+-
+-    @staticmethod
+-    def addresses(src):
+-        return {k: (id(t), t.data_ptr(), t.shape, t.stride(), t.dtype, t.device, tuple(ids))
+-                for k, (t, ids) in src.items()}
+-
+-    def __init__(self, req, src, dirty, requantize):
+-        self.key = req.key
+-        self.proof = self.source(req)
+-        self.sources = src
+-        self.snapshot = self.addresses(src)
+-        self.dirty, self.requantize = dirty, requantize
+-        self.done = torch.npu.Event()
+-        self.ready = self.used = False
+-        self.errors, self.decisions = [], []
+-
+-    def wait(self):
+-        if self.ready:
+-            raise RuntimeError("Repeated KV import wait")
+-        self.done.synchronize()
+-        self.ready = True
+-
+-    def consume(self, req, src, dirty, requantize):
+-        if (not self.ready or self.used or req.key != self.key or self.source(req) != self.proof
+-                or self.dirty != dirty or self.requantize != requantize
+-                or self.snapshot != self.addresses(src)):
+-            raise RuntimeError("KV import changed before publication")
+-        self.used = True
+-        return self.result
+-
+-
+-class BatchState:
+-    def __init__(self, checkpoint, kernel, rank, device, weights, context, capacity=DEFAULT_SLOTS):
+-        self.capacity = validate_slots(capacity)
+-        self.rank = rank
+-        self.context = context
+-        values, self.resources, self.plan, self.layers = reserve(checkpoint, rank, device, context, self.capacity)
+-        if weights.keys() & values.keys():
+-            raise ValueError("Duplicate weight/buffer input")
+-        values.update(weights)
+-        self.values = original_inputs(kernel, values)
+-        self.ptrs = {k: (v.data_ptr(), v.shape, v.dtype, v.stride()) for k, v in self.values.items()
+-                     if torch.is_tensor(v)}
+-        self.routes = NativeRoutes(self.values, context, self.capacity, self.plan.source_shapes('index_cache_pool')[-1][0])
+-        self.owners = [None] * self.capacity
+-        self.packed = PackedHistory(self.capacity)
+-        # Never reuse packed donors as validation receipts or vice versa.
+-        self.validated = PackedHistory(self.capacity)
+-        # Upper bound, in original token positions, on the region the private
+-        # long pools may have written. Unknown at capture / first use. Never
+-        # shared with the native allocator, prefix cache or the draft ring.
+-        self._dirty_ends = ([context] * self.capacity
+-                            if os.environ.get("PD_BOUNDED_CLEAR") == "1" and WIDTH == 6
+-                            else None)
+-        self.reuse_packed = os.environ.get("PD_REUSE_PACKED", "1") == "1"
+-        self.packed_stats = {}
+-        self._upload_failed = False
+-        self._reset_stream = None
+-        self._binding = None
+-        step = self.resources.decode_slot(0)
+-        # Serving now gives each in-flight step its own row-to-slot mapping.
+-        # Bind the tables that _upload_tables actually reads. Only token and
+-        # metadata pools remain generation-owned across steps.
+-        self._step_state = replace(self.resources.state, slot_ids=step.slot_ids,
+-                                   generations=step.generations)
+-        self._tables = {name + "_table": table[rank] for name, table in step.cache_tables.items()}
+-        self._tables["state_block_table"] = step.workspace["state_block_table"][rank]
+-        self._tables["slot_ids"] = step.slot_ids[rank]
+-        self._tables["generations"] = step.generations[rank]
+-        for name, (dtype, _) in _SAMPLING.items():
+-            if name not in step.workspace or name not in self.values:
+-                raise ValueError("Missing K5 sampling input " + name)
+-            host = step.workspace[name][rank]
+-            for table in (host, self.values[name]):
+-                if table.dtype != dtype or table.shape != self._tables["slot_ids"].shape:
+-                    raise ValueError("Invalid K5 sampling input " + name)
+-            self._tables[name] = host
+-        # Reused until shutdown. OnlineRank.bind drains the stream before
+-        # publishing a changed binding, so these buffers cannot be overwritten.
+-        self._staging = {}
+-        self._slot_staging = {}
+-        if torch.device(device).type == "npu":
+-            self._staging = {name: table.pin_memory() for name, table in self._tables.items()
+-                             if name in self.values}
+-            # Every incoming slot has a distinct source until the wave's stream wait.
+-            self._slot_staging = {name: self.resources.state[name][rank].pin_memory()
+-                                  for name in ("state_tokens", "state_meta")}
+-        self._long_views = self._long_table_views()
+-        pages = {}
+-        self._page_tables = []
+-        for name in ("target_window_table", "target_c1a_table", "target_c2a_table"):
+-            width = self._tables[name].shape[-1]
+-            if width not in pages:
+-                pages[width] = torch.arange(self.capacity * width, dtype=torch.int32, device="cpu").reshape(
+-                    self.capacity, width
+-                )
+-            self._page_tables.append((name, pages[width]))
+-
+-    def verify(self):
+-        if self._upload_failed:
+-            raise RuntimeError("Cannot reuse state after a failed upload")
+-        self.routes.verify_aliases()
+-        for k, saved in self.ptrs.items():
+-            t = self.values[k]
+-            if (t.data_ptr(), t.shape, t.dtype, t.stride()) != saved:
+-                raise RuntimeError("Captured address/shape changed: " + k)
+-
+-    def wait_upload(self, stream):
+-        try:
+-            self.routes.wait_upload(stream)
+-        except BaseException:
+-            # The device may still reference the pinned input. Do not retry in place.
+-            self._binding = None
+-            self._upload_failed = True
+-            raise
+-
+-    def setup_private_reset(self):
+-        """Prove the four writable pools are separate from every other graph input."""
+-        self.verify()
+-        names = (*FAMILIES, "draft_window_cache", "window_cache_pool", "state_cache_pool")
+-        device = self.values["native_direct_complete"].device
+-        spans = {}
+-        for name, tensor in self.values.items():
+-            if torch.is_tensor(tensor) and tensor.device == device and tensor.numel():
+-                storage = tensor.untyped_storage()
+-                spans[name] = (storage.data_ptr(), storage.data_ptr() + storage.nbytes())
+-        for name in names:
+-            start, end = spans[name]
+-            if (not self.values[name].is_contiguous() or not start
+-                    or any(lo < end and start < hi for k, (lo, hi) in spans.items() if k != name)):
+-                raise RuntimeError("Private reset requires disjoint storage")
+-        self._reset_stream = torch.npu.Stream()
+-        self._private_spans = tuple(spans[k] for k in names)
+-
+-    def check_import_batch(self, arrivals):
+-        return PendingImport.check_batch(arrivals)
+-
+-    def start_private_reset(self, fence, inputs, event, *, worker=None, req=None):
+-        if self._reset_stream is None:
+-            return
+-        # Only private destinations are dereferenced here. The normal handoff
+-        # still verifies all captured addresses and native aliases after poll.
+-        for name in (*FAMILIES, "draft_window_cache"):
+-            v = self.values[name]
+-            if (v.data_ptr(), v.shape, v.dtype, v.stride()) != self.ptrs[name]:
+-                raise RuntimeError("Private pool changed before reset")
+-        slot = inputs.key[1]
+-        if (self.owners[slot] != fence.owner or self._binding is None
+-                or tuple(key for key, _ in self._binding) != fence.readers
+-                or self._reset_stream == torch.npu.current_stream()):
+-            raise RuntimeError("Private reset has no independent slot or stream")
+-        dirty = None if self._dirty_ends is None else self._dirty_ends[slot]
+-        if req is not None and PendingImport.source(req) is not None:
+-            self._start_import(worker, req, fence, inputs, event, dirty)
+-            return
+-        reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty)
+-        if event.query() or not self.routes.reserve_private(fence, inputs.key):
+-            return
+-        # No origin, donor or table is released. A failed write poisons the
+-        # rank. OnlineRank.close drains *all* streams before dropping storage.
+-        inputs.reset = reset
+-        reset.enqueue(self._reset_stream)
+-
+-    def _start_import(self, worker, req, fence, inputs, event, dirty):
+-        self.verify()
+-        if inputs.key != req.key or inputs.used or inputs.length != req.computed:
+-            raise RuntimeError("Stale KV import destination")
+-        src = producers(worker, req)
+-        stores = set()
+-        for tensor, _ in src.values():
+-            storage = tensor.untyped_storage()
+-            start = storage.data_ptr()
+-            if tensor.device != self.values["native_direct_complete"].device or not start:
+-                raise RuntimeError("Invalid native source device")
+-            stores.add((start, start + storage.nbytes()))
+-        if any(a < d and c < b for a, b in stores for c, d in self._private_spans):
+-            raise RuntimeError("KV import would overwrite native storage")
+-        requantize = worker.online.allow_requantize
+-        pending = PendingImport(req, src, dirty, requantize)
+-        if event.query() or not self.routes.reserve_private(fence, req.key, pending.proof):
+-            return
+-        inputs.imported = pending
+-        begin = time.perf_counter_ns()
+-        with torch.npu.stream(self._reset_stream):
+-            # Never invalidate the old slot's validation record before commit.
+-            local = None
+-            if self.reuse_packed:
+-                local = PackedHistory(self.capacity)
+-                local.entries[:] = self.validated.entries
+-            pending.result = transfer(
+-                src, self.values, self.plan, self.layers, req.slot, req.computed, self.context,
+-                allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
+-                direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
+-                hint=req.private.get(FIELD), decisions=pending.decisions)
+-            pending.done.record(self._reset_stream)
+-        pending.host_us = (time.perf_counter_ns() - begin) // 1000
+-        pending.old_pending = not event.query()
+-
+-    def prepare_inputs(self, worker, req):
+-        if req.bound or "native_direct_complete" not in self.values:
+-            raise RuntimeError("Expected a new direct row")
+-        # The unpublished request owns a snapshot, independent of V1's mutable tables.
+-        req.blocks = tuple(tuple(group) for group in req.blocks)
+-        return DirectInputs(producers(worker, req), self.layers, req.key, req.computed)
+-
+-    def initialize(self, worker, req, anchor, requantize, *, impl=transfer, sources=None, staged=False, defer_checks=False, prepared=None):
+-        if defer_checks and (not staged or impl is not transfer or "native_direct_complete" not in self.values):
+-            raise ValueError("Deferred import requires private staging and direct history")
+-        self.verify()
+-        from decode_metadata import (STATE_DRAFT_WRITE_START, STATE_DRAFT_COUNT,
+-                                     STATE_ANCHOR, STATE_COMMITTED)
+-        length = req.computed
+-        if (req.ready or length != len(req.prompt) - 1 or anchor != req.prompt[-1]
+-                or not 0 <= length < self.context):
+-            raise RuntimeError("Invalid PyPTO first position")
+-        if type(req.slot) is not int or not 0 <= req.slot < self.capacity:
+-            raise ValueError("Invalid KV slot")
+-        # _binding describes table contents, never ownership. A new generation
+-        # can reuse the slot's static page numbers. Force a refresh on a retry.
+-        if self._binding is not None and any(key == req.key for key, _ in self._binding):
+-            self._binding = None
+-        self.routes.before_stage(req.key)
+-        self.owners[req.slot] = None
+-        # Mooncake exports target KV, never local DSpark draft history.
+-        draft_start = length
+-        errors = []
+-        if sources is None:
+-            sources = producers(worker, req)
+-        decisions = []
+-        # Keep the old conversion path available for byte comparisons.
+-        kwargs = {}
+-        if prepared is not None:
+-            if (impl is not transfer or prepared.key != req.key
+-                    or "native_direct_complete" not in self.values):
+-                raise RuntimeError("Prepared input owner changed")
+-            kwargs["prepared"] = prepared
+-        if impl is transfer and "native_direct_complete" in self.values:
+-            kwargs["direct_history"] = True
+-            if self.reuse_packed:
+-                kwargs.update(validated=self.validated, hint=(req.private or {}).get(FIELD),
+-                              decisions=decisions)
+-            else:
+-                self.validated.entries[req.slot] = None
+-            self.packed.entries[req.slot] = None
+-        elif self.reuse_packed and impl is transfer:
+-            kwargs.update(packed=self.packed, hint=(req.private or {}).get(FIELD), decisions=decisions)
+-        else:
+-            self.packed.entries[req.slot] = None
+-        if self._dirty_ends is not None:
+-            known = self._dirty_ends[req.slot]
+-            # Revert to full clearing on any partial import, alternate transfer
+-            # implementation or rejected publication.
+-            self._dirty_ends[req.slot] = self.context
+-            if impl is transfer:
+-                kwargs["dirty_end"] = known
+-        if defer_checks:
+-            kwargs["defer_checks"] = True
+-        if prepared is not None and prepared.imported is not None:
+-            pending = prepared.imported
+-            result = pending.consume(req, sources, kwargs.get("dirty_end"), requantize)
+-            errors, decisions = pending.errors, pending.decisions
+-            self.validated.entries[req.slot] = None
+-            if not defer_checks:
+-                flags, finish = result
+-                result = finish(None if flags is None else flags.cpu())
+-        else:
+-            result = impl(sources, self.values, self.plan, self.layers,
+-                               req.slot, length, self.context, allow_requantize=requantize,
+-                               draft_start=draft_start, metrics=errors, **kwargs)
+-        def finish_import(changed, bindings):
+-            self.routes.stage(req.key, length, bindings)
+-            if changed != len(errors):
+-                raise RuntimeError("Incomplete KV probe")
+-
+-            host = self.resources.state
+-            slot, r = req.slot, self.rank
+-            host.reset_slot(r, slot, generation=req.generation)
+-            host.initialize_slot(r, slot, generation=req.generation, prompt_length=len(req.prompt),
+-                                 anchor_token=anchor, position_limit=self.context)
+-            # initialize_slot also clears the generation-owned history. Correct
+-            # both positions before publishing anything, including offset zero.
+-            meta = host["state_meta"][r, slot]
+-            meta[STATE_ANCHOR] = meta[STATE_COMMITTED] = length
+-            meta[STATE_DRAFT_COUNT] = FIRST_TARGET_ONLY
+-            meta[STATE_DRAFT_WRITE_START] = draft_start
+-            for name in ("state_tokens", "state_meta"):
+-                source = host[name][r, slot]
+-                if staged and name in self._slot_staging:
+-                    pinned = self._slot_staging[name][slot]
+-                    pinned.copy_(source)
+-                    self.values[name][slot].copy_(pinned, non_blocking=True)
+-                else:
+-                    self.values[name][slot].copy_(source)
+-            self.packed_stats = {}
+-            if kwargs.get("direct_history"):
+-                self.packed_stats = {"direct_pages": length // 128, "encoded_rows":
+-                    3 * ((length % 128) // 2) + length % 128}
+-                self.packed_stats["validated_pages_reused"] = 0
+-                if decisions:
+-                    selection, = decisions
+-                    self.validated.publish(slot, selection, ())
+-                    self.packed_stats["validated_pages_reused"] = selection.pages
+-            elif decisions:
+-                selection, = decisions
+-                # All validation and repairs succeeded. Further copies on this
+-                # stream are ordered. Upload failures quarantine the whole pool.
+-                # Preserve the per-request diagnostics for reused groups.
+-                errors.extend(selection.errors)
+-                self.packed.publish(slot, selection, errors)
+-                self.packed_stats = selection.stats(slot, length)
+-                self.packed_stats["packed_repaired_groups"] = len(selection.errors)
+-            if not staged:
+-                self.routes.publish(req.key)
+-                self.owners[slot] = req.key
+-            if errors:
+-                from .kv_error import emit
+-                emit(req.rid, errors)
+-            if self._dirty_ends is not None and impl is transfer:
+-                self._dirty_ends[req.slot] = length
+-                if decisions:
+-                    self.packed_stats["clear_page_bound"] = (known + 127) // 128
+-            return changed
+-
+-        if defer_checks:
+-            flags, finish = result
+-            return flags, lambda bad: finish_import(*finish(bad))
+-        return finish_import(*result)
+-
+-    def size(self, n):
+-        self.values["attention_count"] = self.values["local_moe_tokens"] = n * WIDTH
+-
+-    def bind(self, rows):
+-        """Return whether a new mapping was uploaded. A changed mapping requires a drained replay."""
+-        if self._upload_failed:
+-            raise RuntimeError("Cannot rebind state after a failed upload")
+-        if len(rows) > self.capacity:
+-            raise ValueError("Duplicate or excess live slots")
+-        seen = 0
+-        entries = []
+-        for req in rows:
+-            entry = req.replay_key
+-            key = entry[0]
+-            _, slot, generation = key
+-            if type(slot) is not int or type(generation) is not int:
+-                raise TypeError("DSpark state indices and generation must be integers")
+-            if not 0 <= slot < self.capacity or generation < 0 or self.owners[slot] != key:
+-                raise ValueError("Missing or stale KV owner")
+-            bit = 1 << slot
+-            if seen & bit:
+-                raise ValueError("Duplicate or excess live slots")
+-            seen |= bit
+-            entries.append(entry)
+-        owners = self.routes.prebind(rows)
+-        binding = tuple(entries)
+-        changed = binding != self._binding
+-        if changed:
+-            self.routes.require_drained()
+-        if changed:
+-            previous = self._binding
+-            self._binding = None
+-            self._upload_tables(binding, previous)
+-            self._binding = binding
+-        changed = self.routes.bind(owners) or changed
+-        self.values["accepted_counts"].zero_()
+-        self.size(len(rows))
+-        if self._dirty_ends is not None:
+-            # Reserve before issue, not on completion. Speculative writes past
+-            # rejection and every in-flight launch count, including first step.
+-            # A cancelled bind can only overestimate. K5 writes at most six
+-            # consecutive positions starting at the old anchor (decode_metadata).
+-            for entry in entries:
+-                slot = entry[0][1]
+-                self._dirty_ends[slot] = min(self.context, self._dirty_ends[slot] + WIDTH)
+-        return changed
+-
+-    def _update_rows(self, binding, previous):
+-        """Changing an owner, a slot and a sampling parameter affects different input tables."""
+-        tables = self._tables
+-        dirty = set()
+-        if previous and not binding:
+-            # One fill per column on an idle rank, including all draft layers.
+-            span = slice(0, len(previous))
+-            dirty.update(_SLOT_TABLES)
+-            dirty.add("generations")
+-            for i, name in enumerate(_SAMPLING):
+-                if any(params and params[i] != _NEUTRAL[i] for _, params in previous):
+-                    dirty.add(name)
+-            for name in dirty:
+-                table = tables[name][span] if name in _LONG_TABLES else tables[name]
+-                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
+-            return dirty, span
+-        if previous is None:
+-            for name, table in tables.items():
+-                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
+-            dirty.update(tables)
+-        first, last = self.capacity, -1
+-        for row, (old, new) in enumerate(zip_longest(previous or (), binding, fillvalue=_EMPTY)):
+-            if old == new:
+-                continue
+-            (_, prior_slot, prior_gen), prior_params = old
+-            (_, slot, generation), params = new
+-            for name, before, after in zip(_SAMPLING, prior_params or _NEUTRAL, params or _NEUTRAL, strict=True):
+-                if before != after:
+-                    tables[name][row] = after
+-                    dirty.add(name)
+-            if prior_gen != generation:
+-                dirty.add("generations")
+-            if slot != prior_slot or generation != prior_gen:
+-                if slot < 0:
+-                    tables["slot_ids"][row] = tables["generations"][row] = -1
+-                else:
+-                    self._step_state.bind_request(self.rank, row, slot=slot, generation=generation)
+-            if slot == prior_slot:
+-                continue
+-            first, last = min(first, row), row
+-            dirty.update(_SLOT_TABLES)
+-            tables["state_block_table"][row, 0] = slot
+-            for name, pages in self._page_tables:
+-                if slot < 0:
+-                    tables[name][row].fill_(-1)
+-                else:
+-                    tables[name][row].copy_(pages[slot])
+-            tables["draft_table"][:, row].copy_(tables["target_window_table"][row].expand(3, 3))
+-        return dirty, slice(None) if previous is None else slice(first, last + 1)
+-
+-    def _long_table_views(self):
+-        # These CPU int32 tables and staging buffers are fixed for the rank's
+-        # lifetime. Cache only views, never values or the previous row mapping.
+-        return {name: (self._tables[name].numpy(), self._staging[name].numpy())
+-                for name in _LONG_TABLES if name in self._staging}
+-
+-    def _upload_tables(self, binding, previous):
+-        dirty, span = self._update_rows(binding, previous)
+-        for name, table in self._tables.items():
+-            if name not in dirty or name not in self.values:
+-                continue
+-            dest = self.values[name]
+-            pinned = self._staging.get(name)
+-            if name in _LONG_TABLES:
+-                dest = dest[span]
+-                if pinned is not None:
+-                    source, target = self._long_views[name]
+-                    target[span] = source[span]
+-                    dest.copy_(pinned[span], non_blocking=True)
+-                    continue
+-                table = table[span]
+-            if pinned is not None:
+-                pinned.copy_(table)
+-                dest.copy_(pinned, non_blocking=True)
+-            else:
+-                dest.copy_(table)
++"""Fixed addresses, dynamic row -> slot mapping. Only live rows are published."""
++import time
++import json
++import os
++from .packed_prefix import FIELD, PackedHistory
++from dataclasses import replace
++from itertools import zip_longest
++from pathlib import Path
++
++import torch
++
++from .kv import producers
++from .transfer_four import DirectInputs, FAMILIES, PrivateReset, transfer
++from .worker_routes import NativeRoutes, original_inputs
++from .protocol import DEFAULT_SLOTS, GAPS, VOCAB, WIDTH, validate_slots
++
++# Signed one-shot marker in the existing K5 ABI. The drafter only assigns
++# owners at count == 0. prepare/accept clamp negatives to zero, accept
++# advances anchor + committed by one and clears the marker on the device.
++FIRST_TARGET_ONLY = -1
++
++# The K5 graph uses the same neutral values for greedy requests and inactive rows.
++_SAMPLING = {
++    "sampling_temperatures": (torch.float32, 1e-5),
++    "sampling_top_ps": (torch.float32, 1.0),
++    "sampling_seeds": (torch.int64, 0),
++}
++_LONG_TABLES = ("target_c1a_table", "target_c2a_table")
++_SLOT_TABLES = ("slot_ids", "state_block_table", "target_window_table", "draft_table", *_LONG_TABLES)
++_NEUTRAL = tuple(default for _, default in _SAMPLING.values())
++_EMPTY = ((None, -1, -1), None)
++
++
++def reserve(checkpoint, rank, device, context, capacity=DEFAULT_SLOTS):
++    validate_slots(capacity)
++    import decode_fwd as abi
++    from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
++    from pypto_serving.model.deepseek_v41.dspark_resources import DSparkResourceLayout, allocate_dspark_host_resources
++    from pypto_serving.model.deepseek_v41.task_args import build_cache_groups
++    from pypto_serving.model.deepseek_v41.weight_loader import plan_layers
++    from rope_tables import prepare_decode_rope_tables
++
++    if not 384 <= context <= 1048576:
++        raise ValueError("Need three rolling pages and at most 1M positions")
++    layers = plan_layers(json.loads((Path(checkpoint) / "config.json").read_text()))
++    groups = build_cache_groups(layers, context, dp_size=8, request_slots=capacity)
++    plan = plan_decode_cache_pools(layers, groups, max_seq_len=context, request_slots=capacity,
++                                   primary_num_blocks=groups[0].max_blocks_per_seq * capacity,
++                                   abi=abi, max_prefill_tokens=min(context, 384))
++    layout = DSparkResourceLayout(8, context, vocab_size=VOCAB)
++    resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
++    step = resources.decode_slot(0)
++    values = {name: t[rank].clone().to(device) for name, t in step.workspace.items()}
++    for name in layout.state_shapes:
++        values[name] = resources.state[name][rank].clone().to(device)
++    for name, t in step.cache_tables.items():
++        values[name + "_table"] = t[rank].clone().to(device)
++    values["c2a_index_block_table"] = values["target_c2a_table"]
++    values["c1a_index_block_table"] = values["target_c1a_table"]
++    values["qkv_rope_tables"] = prepare_decode_rope_tables(context).to(device)
++    values["draft_rope_table"] = values["qkv_rope_tables"][0]
++    values["sample_logits_buf"] = torch.empty((64, VOCAB), dtype=torch.float32, device=device)
++    values["rank"] = rank
++    values["local_moe_tokens"] = values["attention_count"] = 0
++    values["draft_window_cache"] = torch.zeros((3, 48, 128, 1, 528), device=device, dtype=torch.uint8)
++    for spec in plan.buffers:
++        dtype = torch.uint8 if spec.dtype == torch.float8_e8m0fnu else spec.dtype
++        values[spec.name] = torch.zeros(spec.shape[1:], dtype=dtype, device=device).view(spec.dtype)
++    return values, resources, plan, layers
++
++
++class PendingImport:
++    """One private conversion. Do not publish native bindings or a validation hit yet."""
++
++    @staticmethod
++    def source(req):
++        packet = req.private or {}
++        receipt = packet.get("pd_ready_import")
++        if receipt is None:
++            return None
++        rid, n, handle, pages, state, ring, kept = receipt
++        pages, ring = tuple(pages), tuple(ring)
++        if (rid != req.rid or type(n) is not int or n != req.computed or n <= 0
++                or len(req.prompt) != n + 1 or req.bound or packet.get("confirmed_length") != n
++                or packet.get("bounded_replay_length") != 0 or packet.get("draft_write_start") != n
++                or type(handle) is not int or packet.get("allocation_handle") != handle
++                or type(kept) is not int or not 0 <= kept < len(pages)
++                or len(req.blocks) != 4 or len(pages) != (n + 127) // 128
++                or tuple(req.blocks[0][:len(pages)]) != pages or tuple(req.blocks[1][:1]) != (state,)
++                or type(state) is not int or state <= 0 or state in pages):
++            raise RuntimeError("Mismatched D import receipt")
++        width = packet["blocks_per_allocation"]
++        required = {1 + handle * width + j % width
++                    for j in range(max(0, n-128)//128, len(pages))}
++        if not required.issubset(ring):
++            return None
++        return pages, state, kept
++
++    @staticmethod
++    def check_batch(rows):
++        """Two arrivals can share confirmed history, never state, tails or rings."""
++        shared, exclusive, rings, unknown = set(), set(), set(), set()
++        for req in rows:
++            proof = PendingImport.source(req)
++            packet = req.private or {}
++            if proof is None:
++                if len(req.blocks) != 4 or not req.blocks[1] or "allocation_handle" not in packet:
++                    return False
++                pages, state = req.blocks[0][:(req.computed + 127)//128], req.blocks[1][0]
++                if unknown.intersection(pages) or shared.intersection(pages):
++                    return False
++                unknown.update(pages)
++                kept = 0
++            else:
++                pages, state, kept = proof
++                if unknown.intersection(pages):
++                    return False
++            handle = packet["allocation_handle"]
++            fresh = set(pages[kept:]) | {state}
++            if (handle in rings or state in pages or not exclusive.isdisjoint(pages)
++                    or not fresh.isdisjoint(shared) or not fresh.isdisjoint(exclusive)):
++                raise RuntimeError("Batch imports share a mutable page or ring")
++            shared.update(pages[:kept])
++            exclusive.update(fresh)
++            rings.add(handle)
++        return True
++
++    @staticmethod
++    def addresses(src):
++        return {k: (id(t), t.data_ptr(), t.shape, t.stride(), t.dtype, t.device, tuple(ids))
++                for k, (t, ids) in src.items()}
++
++    def __init__(self, req, src, dirty, requantize):
++        self.key = req.key
++        self.proof = self.source(req)
++        self.sources = src
++        self.snapshot = self.addresses(src)
++        self.dirty, self.requantize = dirty, requantize
++        self.done = torch.npu.Event()
++        self.ready = self.used = False
++        self.errors, self.decisions = [], []
++
++    def wait(self):
++        if self.ready:
++            raise RuntimeError("Repeated KV import wait")
++        self.done.synchronize()
++        self.ready = True
++
++    def consume(self, req, src, dirty, requantize):
++        if (not self.ready or self.used or req.key != self.key or self.source(req) != self.proof
++                or self.dirty != dirty or self.requantize != requantize
++                or self.snapshot != self.addresses(src)):
++            raise RuntimeError("KV import changed before publication")
++        self.used = True
++        return self.result
++
++
++class BatchState:
++    def __init__(self, checkpoint, kernel, rank, device, weights, context, capacity=DEFAULT_SLOTS):
++        self.capacity = validate_slots(capacity)
++        self.rank = rank
++        self.context = context
++        values, self.resources, self.plan, self.layers = reserve(checkpoint, rank, device, context, self.capacity)
++        if weights.keys() & values.keys():
++            raise ValueError("Duplicate weight/buffer input")
++        values.update(weights)
++        self.values = original_inputs(kernel, values)
++        self.ptrs = {k: (v.data_ptr(), v.shape, v.dtype, v.stride()) for k, v in self.values.items()
++                     if torch.is_tensor(v)}
++        self.routes = NativeRoutes(self.values, context, self.capacity, self.plan.source_shapes('index_cache_pool')[-1][0])
++        self.owners = [None] * self.capacity
++        self.packed = PackedHistory(self.capacity)
++        # Never reuse packed donors as validation receipts or vice versa.
++        self.validated = PackedHistory(self.capacity)
++        # Upper bound, in original token positions, on the region the private
++        # long pools may have written. Unknown at capture / first use. Never
++        # shared with the native allocator, prefix cache or the draft ring.
++        self._dirty_ends = ([context] * self.capacity
++                            if os.environ.get("PD_BOUNDED_CLEAR") == "1" and WIDTH == 6
++                            else None)
++        self.reuse_packed = os.environ.get("PD_REUSE_PACKED", "1") == "1"
++        self.packed_stats = {}
++        self._upload_failed = False
++        self._reset_stream = None
++        self._binding = None
++        step = self.resources.decode_slot(0)
++        # Serving now gives each in-flight step its own row-to-slot mapping.
++        # Bind the tables that _upload_tables actually reads. Only token and
++        # metadata pools remain generation-owned across steps.
++        self._step_state = replace(self.resources.state, slot_ids=step.slot_ids,
++                                   generations=step.generations)
++        self._tables = {name + "_table": table[rank] for name, table in step.cache_tables.items()}
++        self._tables["state_block_table"] = step.workspace["state_block_table"][rank]
++        self._tables["slot_ids"] = step.slot_ids[rank]
++        self._tables["generations"] = step.generations[rank]
++        for name, (dtype, _) in _SAMPLING.items():
++            if name not in step.workspace or name not in self.values:
++                raise ValueError("Missing K5 sampling input " + name)
++            host = step.workspace[name][rank]
++            for table in (host, self.values[name]):
++                if table.dtype != dtype or table.shape != self._tables["slot_ids"].shape:
++                    raise ValueError("Invalid K5 sampling input " + name)
++            self._tables[name] = host
++        # Reused until shutdown. OnlineRank.bind drains the stream before
++        # publishing a changed binding, so these buffers cannot be overwritten.
++        self._staging = {}
++        self._slot_staging = {}
++        if torch.device(device).type == "npu":
++            self._staging = {name: table.pin_memory() for name, table in self._tables.items()
++                             if name in self.values}
++            # Every incoming slot has a distinct source until the wave's stream wait.
++            self._slot_staging = {name: self.resources.state[name][rank].pin_memory()
++                                  for name in ("state_tokens", "state_meta")}
++        self._long_views = self._long_table_views()
++        pages = {}
++        self._page_tables = []
++        for name in ("target_window_table", "target_c1a_table", "target_c2a_table"):
++            width = self._tables[name].shape[-1]
++            if width not in pages:
++                pages[width] = torch.arange(self.capacity * width, dtype=torch.int32, device="cpu").reshape(
++                    self.capacity, width
++                )
++            self._page_tables.append((name, pages[width]))
++        # Keep views of the same CPU mirrors only. Never store a prior row mapping.
++        self._row_mirrors = tuple((self._tables[name].numpy(), source.numpy())
++                                  for name, source in self._page_tables)
++        self._draft_rows = self._tables["draft_table"].numpy()
++        self._window_rows = self._tables["target_window_table"].numpy()
++
++    def verify(self):
++        if self._upload_failed:
++            raise RuntimeError("Cannot reuse state after a failed upload")
++        self.routes.verify_aliases()
++        for k, saved in self.ptrs.items():
++            t = self.values[k]
++            if (t.data_ptr(), t.shape, t.dtype, t.stride()) != saved:
++                raise RuntimeError("Captured address/shape changed: " + k)
++
++    def wait_upload(self, stream):
++        try:
++            self.routes.wait_upload(stream)
++        except BaseException:
++            # The device may still reference the pinned input. Do not retry in place.
++            self._binding = None
++            self._upload_failed = True
++            raise
++
++    def setup_private_reset(self):
++        """Prove the four writable pools are separate from every other graph input."""
++        self.verify()
++        names = (*FAMILIES, "draft_window_cache", "window_cache_pool", "state_cache_pool")
++        device = self.values["native_direct_complete"].device
++        spans = {}
++        for name, tensor in self.values.items():
++            if torch.is_tensor(tensor) and tensor.device == device and tensor.numel():
++                storage = tensor.untyped_storage()
++                spans[name] = (storage.data_ptr(), storage.data_ptr() + storage.nbytes())
++        for name in names:
++            start, end = spans[name]
++            if (not self.values[name].is_contiguous() or not start
++                    or any(lo < end and start < hi for k, (lo, hi) in spans.items() if k != name)):
++                raise RuntimeError("Private reset requires disjoint storage")
++        self._reset_stream = torch.npu.Stream()
++        self._private_spans = tuple(spans[k] for k in names)
++
++    def check_import_batch(self, arrivals):
++        return PendingImport.check_batch(arrivals)
++
++    def start_private_reset(self, fence, inputs, event, *, worker=None, req=None):
++        if self._reset_stream is None:
++            return
++        # Only private destinations are dereferenced here. The normal handoff
++        # still verifies all captured addresses and native aliases after poll.
++        for name in (*FAMILIES, "draft_window_cache"):
++            v = self.values[name]
++            if (v.data_ptr(), v.shape, v.dtype, v.stride()) != self.ptrs[name]:
++                raise RuntimeError("Private pool changed before reset")
++        slot = inputs.key[1]
++        if (self.owners[slot] != fence.owner or self._binding is None
++                or tuple(key for key, _ in self._binding) != fence.readers
++                or self._reset_stream == torch.npu.current_stream()):
++            raise RuntimeError("Private reset has no independent slot or stream")
++        dirty = None if self._dirty_ends is None else self._dirty_ends[slot]
++        if req is not None and PendingImport.source(req) is not None:
++            self._start_import(worker, req, fence, inputs, event, dirty)
++            return
++        reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty)
++        if event.query() or not self.routes.reserve_private(fence, inputs.key):
++            return
++        # No origin, donor or table is released. A failed write poisons the
++        # rank. OnlineRank.close drains *all* streams before dropping storage.
++        inputs.reset = reset
++        reset.enqueue(self._reset_stream)
++
++    def _start_import(self, worker, req, fence, inputs, event, dirty):
++        self.verify()
++        if inputs.key != req.key or inputs.used or inputs.length != req.computed:
++            raise RuntimeError("Stale KV import destination")
++        src = producers(worker, req)
++        stores = set()
++        for tensor, _ in src.values():
++            storage = tensor.untyped_storage()
++            start = storage.data_ptr()
++            if tensor.device != self.values["native_direct_complete"].device or not start:
++                raise RuntimeError("Invalid native source device")
++            stores.add((start, start + storage.nbytes()))
++        if any(a < d and c < b for a, b in stores for c, d in self._private_spans):
++            raise RuntimeError("KV import would overwrite native storage")
++        requantize = worker.online.allow_requantize
++        pending = PendingImport(req, src, dirty, requantize)
++        if event.query() or not self.routes.reserve_private(fence, req.key, pending.proof):
++            return
++        inputs.imported = pending
++        begin = time.perf_counter_ns()
++        with torch.npu.stream(self._reset_stream):
++            # Never invalidate the old slot's validation record before commit.
++            local = None
++            if self.reuse_packed:
++                local = PackedHistory(self.capacity)
++                local.entries[:] = self.validated.entries
++            pending.result = transfer(
++                src, self.values, self.plan, self.layers, req.slot, req.computed, self.context,
++                allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
++                direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
++                hint=req.private.get(FIELD), decisions=pending.decisions)
++            pending.done.record(self._reset_stream)
++        pending.host_us = (time.perf_counter_ns() - begin) // 1000
++        pending.old_pending = not event.query()
++
++    def prepare_inputs(self, worker, req):
++        if req.bound or "native_direct_complete" not in self.values:
++            raise RuntimeError("Expected a new direct row")
++        # The unpublished request owns a snapshot, independent of V1's mutable tables.
++        req.blocks = tuple(tuple(group) for group in req.blocks)
++        return DirectInputs(producers(worker, req), self.layers, req.key, req.computed)
++
++    def initialize(self, worker, req, anchor, requantize, *, impl=transfer, sources=None, staged=False, defer_checks=False, prepared=None):
++        if defer_checks and (not staged or impl is not transfer or "native_direct_complete" not in self.values):
++            raise ValueError("Deferred import requires private staging and direct history")
++        self.verify()
++        from decode_metadata import (STATE_DRAFT_WRITE_START, STATE_DRAFT_COUNT,
++                                     STATE_ANCHOR, STATE_COMMITTED)
++        length = req.computed
++        if (req.ready or length != len(req.prompt) - 1 or anchor != req.prompt[-1]
++                or not 0 <= length < self.context):
++            raise RuntimeError("Invalid PyPTO first position")
++        if type(req.slot) is not int or not 0 <= req.slot < self.capacity:
++            raise ValueError("Invalid KV slot")
++        # _binding describes table contents, never ownership. A new generation
++        # can reuse the slot's static page numbers. Force a refresh on a retry.
++        if self._binding is not None and any(key == req.key for key, _ in self._binding):
++            self._binding = None
++        self.routes.before_stage(req.key)
++        self.owners[req.slot] = None
++        # Mooncake exports target KV, never local DSpark draft history.
++        draft_start = length
++        errors = []
++        if sources is None:
++            sources = producers(worker, req)
++        decisions = []
++        # Keep the old conversion path available for byte comparisons.
++        kwargs = {}
++        if prepared is not None:
++            if (impl is not transfer or prepared.key != req.key
++                    or "native_direct_complete" not in self.values):
++                raise RuntimeError("Prepared input owner changed")
++            kwargs["prepared"] = prepared
++        if impl is transfer and "native_direct_complete" in self.values:
++            kwargs["direct_history"] = True
++            if self.reuse_packed:
++                kwargs.update(validated=self.validated, hint=(req.private or {}).get(FIELD),
++                              decisions=decisions)
++            else:
++                self.validated.entries[req.slot] = None
++            self.packed.entries[req.slot] = None
++        elif self.reuse_packed and impl is transfer:
++            kwargs.update(packed=self.packed, hint=(req.private or {}).get(FIELD), decisions=decisions)
++        else:
++            self.packed.entries[req.slot] = None
++        if self._dirty_ends is not None:
++            known = self._dirty_ends[req.slot]
++            # Revert to full clearing on any partial import, alternate transfer
++            # implementation or rejected publication.
++            self._dirty_ends[req.slot] = self.context
++            if impl is transfer:
++                kwargs["dirty_end"] = known
++        if defer_checks:
++            kwargs["defer_checks"] = True
++        if prepared is not None and prepared.imported is not None:
++            pending = prepared.imported
++            result = pending.consume(req, sources, kwargs.get("dirty_end"), requantize)
++            errors, decisions = pending.errors, pending.decisions
++            self.validated.entries[req.slot] = None
++            if not defer_checks:
++                flags, finish = result
++                result = finish(None if flags is None else flags.cpu())
++        else:
++            result = impl(sources, self.values, self.plan, self.layers,
++                               req.slot, length, self.context, allow_requantize=requantize,
++                               draft_start=draft_start, metrics=errors, **kwargs)
++        def finish_import(changed, bindings):
++            self.routes.stage(req.key, length, bindings)
++            if changed != len(errors):
++                raise RuntimeError("Incomplete KV probe")
++
++            host = self.resources.state
++            slot, r = req.slot, self.rank
++            host.reset_slot(r, slot, generation=req.generation)
++            host.initialize_slot(r, slot, generation=req.generation, prompt_length=len(req.prompt),
++                                 anchor_token=anchor, position_limit=self.context)
++            # initialize_slot also clears the generation-owned history. Correct
++            # both positions before publishing anything, including offset zero.
++            meta = host["state_meta"][r, slot]
++            meta[STATE_ANCHOR] = meta[STATE_COMMITTED] = length
++            meta[STATE_DRAFT_COUNT] = FIRST_TARGET_ONLY
++            meta[STATE_DRAFT_WRITE_START] = draft_start
++            for name in ("state_tokens", "state_meta"):
++                source = host[name][r, slot]
++                if staged and name in self._slot_staging:
++                    pinned = self._slot_staging[name][slot]
++                    pinned.copy_(source)
++                    self.values[name][slot].copy_(pinned, non_blocking=True)
++                else:
++                    self.values[name][slot].copy_(source)
++            self.packed_stats = {}
++            if kwargs.get("direct_history"):
++                self.packed_stats = {"direct_pages": length // 128, "encoded_rows":
++                    3 * ((length % 128) // 2) + length % 128}
++                self.packed_stats["validated_pages_reused"] = 0
++                if decisions:
++                    selection, = decisions
++                    self.validated.publish(slot, selection, ())
++                    self.packed_stats["validated_pages_reused"] = selection.pages
++            elif decisions:
++                selection, = decisions
++                # All validation and repairs succeeded. Further copies on this
++                # stream are ordered. Upload failures quarantine the whole pool.
++                # Preserve the per-request diagnostics for reused groups.
++                errors.extend(selection.errors)
++                self.packed.publish(slot, selection, errors)
++                self.packed_stats = selection.stats(slot, length)
++                self.packed_stats["packed_repaired_groups"] = len(selection.errors)
++            if not staged:
++                self.routes.publish(req.key)
++                self.owners[slot] = req.key
++            if errors:
++                from .kv_error import emit
++                emit(req.rid, errors)
++            if self._dirty_ends is not None and impl is transfer:
++                self._dirty_ends[req.slot] = length
++                if decisions:
++                    self.packed_stats["clear_page_bound"] = (known + 127) // 128
++            return changed
++
++        if defer_checks:
++            flags, finish = result
++            return flags, lambda bad: finish_import(*finish(bad))
++        return finish_import(*result)
++
++    def size(self, n):
++        self.values["attention_count"] = self.values["local_moe_tokens"] = n * WIDTH
++
++    def bind(self, rows):
++        """Return whether a new mapping was uploaded. A changed mapping requires a drained replay."""
++        if self._upload_failed:
++            raise RuntimeError("Cannot rebind state after a failed upload")
++        if len(rows) > self.capacity:
++            raise ValueError("Duplicate or excess live slots")
++        seen = 0
++        entries = []
++        for req in rows:
++            entry = req.replay_key
++            key = entry[0]
++            _, slot, generation = key
++            if type(slot) is not int or type(generation) is not int:
++                raise TypeError("DSpark state indices and generation must be integers")
++            if not 0 <= slot < self.capacity or generation < 0 or self.owners[slot] != key:
++                raise ValueError("Missing or stale KV owner")
++            bit = 1 << slot
++            if seen & bit:
++                raise ValueError("Duplicate or excess live slots")
++            seen |= bit
++            entries.append(entry)
++        owners = self.routes.prebind(rows)
++        binding = tuple(entries)
++        changed = binding != self._binding
++        if changed:
++            self.routes.require_drained()
++        if changed:
++            previous = self._binding
++            self._binding = None
++            self._upload_tables(binding, previous)
++            self._binding = binding
++        changed = self.routes.bind(owners) or changed
++        self.values["accepted_counts"].zero_()
++        self.size(len(rows))
++        if self._dirty_ends is not None:
++            # Reserve before issue, not on completion. Speculative writes past
++            # rejection and every in-flight launch count, including first step.
++            # A cancelled bind can only overestimate. K5 writes at most six
++            # consecutive positions starting at the old anchor (decode_metadata).
++            for entry in entries:
++                slot = entry[0][1]
++                self._dirty_ends[slot] = min(self.context, self._dirty_ends[slot] + WIDTH)
++        return changed
++
++    def _update_rows(self, binding, previous):
++        """Changing an owner, a slot and a sampling parameter affects different input tables."""
++        tables = self._tables
++        dirty = set()
++        if previous and not binding:
++            # One fill per column on an idle rank, including all draft layers.
++            span = slice(0, len(previous))
++            dirty.update(_SLOT_TABLES)
++            dirty.add("generations")
++            for i, name in enumerate(_SAMPLING):
++                if any(params and params[i] != _NEUTRAL[i] for _, params in previous):
++                    dirty.add(name)
++            for name in dirty:
++                table = tables[name][span] if name in _LONG_TABLES else tables[name]
++                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
++            return dirty, span
++        if previous is None:
++            for name, table in tables.items():
++                table.fill_(_SAMPLING[name][1] if name in _SAMPLING else -1)
++            dirty.update(tables)
++        first, last = self.capacity, -1
++        for row, (old, new) in enumerate(zip_longest(previous or (), binding, fillvalue=_EMPTY)):
++            if old == new:
++                continue
++            (_, prior_slot, prior_gen), prior_params = old
++            (_, slot, generation), params = new
++            for name, before, after in zip(_SAMPLING, prior_params or _NEUTRAL, params or _NEUTRAL, strict=True):
++                if before != after:
++                    tables[name][row] = after
++                    dirty.add(name)
++            if prior_gen != generation:
++                dirty.add("generations")
++            if slot != prior_slot or generation != prior_gen:
++                if slot < 0:
++                    tables["slot_ids"][row] = tables["generations"][row] = -1
++                else:
++                    self._step_state.bind_request(self.rank, row, slot=slot, generation=generation)
++            if slot == prior_slot:
++                continue
++            first, last = min(first, row), row
++            dirty.update(_SLOT_TABLES)
++            tables["state_block_table"][row, 0] = slot
++            if not GAPS:
++                for name, pages in self._page_tables:
++                    if slot < 0:
++                        tables[name][row].fill_(-1)
++                    else:
++                        tables[name][row].copy_(pages[slot])
++                tables["draft_table"][:, row].copy_(tables["target_window_table"][row].expand(3, 3))
++                continue
++            for mirror, pages in self._row_mirrors:
++                if slot < 0:
++                    mirror[row].fill(-1)
++                else:
++                    mirror[row] = pages[slot]
++            self._draft_rows[:, row] = self._window_rows[row]
++        return dirty, slice(None) if previous is None else slice(first, last + 1)
++
++    def _long_table_views(self):
++        # These CPU int32 tables and staging buffers are fixed for the rank's
++        # lifetime. Cache only views, never values or the previous row mapping.
++        return {name: (self._tables[name].numpy(), self._staging[name].numpy())
++                for name in _LONG_TABLES if name in self._staging}
++
++    def _upload_tables(self, binding, previous):
++        dirty, span = self._update_rows(binding, previous)
++        for name, table in self._tables.items():
++            if name not in dirty or name not in self.values:
++                continue
++            dest = self.values[name]
++            pinned = self._staging.get(name)
++            if name in _LONG_TABLES:
++                dest = dest[span]
++                if pinned is not None:
++                    source, target = self._long_views[name]
++                    target[span] = source[span]
++                    dest.copy_(pinned[span], non_blocking=True)
++                    continue
++                table = table[span]
++            if pinned is not None:
++                pinned.copy_(table)
++                dest.copy_(pinned, non_blocking=True)
++            else:
++                dest.copy_(table)

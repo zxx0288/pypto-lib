@@ -1,0 +1,343 @@
+diff --git a/check_guard.py b/check_guard.py
+new file mode 100644
+--- /dev/null
++++ b/check_guard.py
+@@ -0,0 +1,77 @@
++"""Run the actual instrumentation around a simulated D16 bind/launch/readback."""
++import json,torch
++from types import SimpleNamespace as NS
++from d16_state import install
++from decode_metadata import STATE_DRAFT_WRITE_START
++from compare import compare
++from fixed_kv import KEYS
++from check_state import new_state
++s=new_state()
++v=s.values
++v['sample_logits_buf']=torch.zeros(96,128)
++h=s.resources.state
++logs=[]
++rank=NS(request=s,_first_rows=[])
++active=[]
++def bind(rows,wait=True):
++    active[:]=rows
++    rank._first_rows=[]
++    for i,r in enumerate(rows):
++        if r.bound:continue
++        rank._first_rows.append((i,r.slot,r.temperature,r.seed))
++        k=r.slot
++        h.reset_slot(0,k,generation=r.generation)
++        h.initialize_slot(0,k,generation=r.generation,prompt_length=len(r.prompt),anchor_token=r.prompt[-1],position_limit=s.context)
++        m=h.meta[0,k];m[2]=m[3]=r.computed;m[4]=-1;m[STATE_DRAFT_WRITE_START]=r.computed
++        v['state_meta'][k].copy_(m);v['state_tokens'][k].copy_(h.tokens[0,k])
++        s.routes.leases[r.key]=(k*64,24)
++        for _,table in s._page_tables[1:]:
++            table[k].fill_(-1);table[k,:24]=torch.arange(k*64,k*64+24)
++    prev=getattr(s,'_binding',None)
++    s._binding=tuple(r.replay_key for r in rows)
++    s.routes.active=tuple(r.key for r in rows)
++    s._upload_tables(s._binding,prev)
++    return len(rows)
++def launch(n,slot,graph):
++    for i,r in enumerate(active):
++        k=r.slot
++        token=10+k
++        v['active_widths'][i]=6 if r.bound else 1
++        v['accepted_counts'][i]=1
++        v['target_sampled_ids'][6*i,0]=token
++        v['target_sampled_ids'][6*i,1]=-1 if r.bound else 0
++        v['last_sampled'][i]=v['anchor_ids'][i]=v['state_tokens'][k,0]=v['accepted_ids'][i,0]=token
++        v['draft_ids'][i].fill_(k)
++        v['mtp_token_ids_pool'][5*(k+1):5*(k+2)].fill_(k)
++        v['state_tokens'][k,1:].fill_(k)
++        v['state_meta'][k,2:4]+=1
++        v['state_meta'][k,4]=0
++    return n
++rank.bind=bind;rank._launch=launch
++w=NS(online=rank,_transition_guard=True,_wave_id=0)
++install(w,lambda name,**kw:logs.append((name,kw)))
++def owner(i,g):
++ key=(f"cmpl-test-{i}-{g}",i,g)
++ return NS(slot=i,generation=g,key=key,replay_key=(key,(1.,1.,400+i+g)),bound=False,prompt=[21]*130,computed=129,temperature=1.,seed=400+i+g)
++def step(rows):
++    first=any(not r.bound for r in rows)
++    rank.bind(rows,wait=not first)
++    if first:w._verify_after_upload(rows)
++    w._wave_id+=1
++    assert rank._launch(len(rows),None,None)==len(rows)
++    for r in rows:r.bound=True
++rows=[owner(i,1)for i in range(14)]
++for _ in range(12):step(rows)
++rows.pop(4)
++for _ in range(12):step(rows)
++rows.append(owner(4,2));step(rows)
++commits=[x for name,x in logs if name=='d16_commit']
++assert len(commits)==12*27+14 and sum(c['first'] for c in commits)==15
++assert len({c['key']for c in commits})==15 and commits[-1]['generation']==2
++x={k:dict(item=[k],events=[[1,[10,11]]],reason='length')for k in KEYS}
++y={k:dict(item=[k],events=[[1,[10]],[2,[11]]],reason='length')for k in KEYS}
++assert not compare(x,y)
++y['base-0-0']['reason']='stop'
++y['base-1-0']['events'][1][1]=[13]
++assert set(compare(x,y))=={'base-0-0','base-1-0'}
++print('BOUNDARY_OBSERVER_PASS',len(commits),'COMPARE_PASS',len(x))
+diff --git a/check_state.py b/check_state.py
+new file mode 100644
+--- /dev/null
++++ b/check_state.py
+@@ -0,0 +1,140 @@
++"""Pure CPU. Run the actual D16 table uploader, slot reset and lease allocator."""
++import torch, ast, os, json, hashlib, dataclasses, collections, threading
++from pathlib import Path
++from types import SimpleNamespace as NS
++from d16_state import refresh,verify_bind,POOLS
++from slot_guard import check_pages,check_commit
++from prefix_guard import check_new
++from wzc_online.buffers import BatchState
++from wzc_online.page_lease import Reservations
++from decode_metadata import STATE_DRAFT_WRITE_START
++assert os.environ['ASCEND_RT_VISIBLE_DEVICES']=='-1' and not os.getenv('TASK_DEVICE')
++torch.set_num_threads(1)
++from fixed_kv import contract,KEYS
++pins=json.load(open('expected.json'))
++assert set(pins)==KEYS
++for key,v in pins.items():assert contract(Path.cwd(),key)[0]['request']==v
++assert len(list(Path('.').glob('*.req')))==160
++print("REQUEST_PINS_OK",len(pins))
++source=Path(os.environ['D'])/'ports/pypto-serving/pypto_serving/model/deepseek_v41/dspark_resources.py'
++tree=ast.parse(source.read_bytes())
++defs=[n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='DSparkHostState' or isinstance(n,ast.Assign) and getattr(n.targets[0],'id','').startswith('_STATE_')]
++env=dict(torch=torch,dataclass=dataclasses.dataclass,DSPARK_ENGRAM_HISTORY=3,DSPARK_ROWS_PER_REQUEST=6)
++exec(compile(ast.Module(body=defs,type_ignores=[]),str(source),'exec'),env)
++def blank(*shape,dtype=torch.int32):return torch.full(shape,-1,dtype=dtype)
++def new_state():
++ a=object.__new__(BatchState)
++ tables=a._tables={k:blank(16) for k in ('slot_ids','generations')}
++ tables.update(target_window_table=blank(16,3),target_c1a_table=blank(16,8192),target_c2a_table=blank(16,8192),
++  draft_table=blank(3,16,3),state_block_table=blank(16,1),sampling_temperatures=blank(16,dtype=torch.float32),
++  sampling_top_ps=blank(16,dtype=torch.float32),sampling_seeds=blank(16,dtype=torch.int64))
++ a._staging={k:v.clone()for k,v in tables.items()}
++ a._long_views=a._long_table_views()
++ a._page_tables=[('target_window_table',torch.arange(48,dtype=torch.int32).view(16,3)),('target_c1a_table',blank(16,8192)),('target_c2a_table',blank(16,8192))]
++ a.rank=0;a.context=1048576;a.capacity=16;a.owners=[None]*16
++ a.routes=NS(lock=threading.Lock(),reads=set(),pooled=True,leases={})
++ host=env['DSparkHostState'](tables['slot_ids'][None],tables['generations'][None],blank(1,16,6,dtype=torch.int64),blank(1,16,16),
++    blank(1,85),blank(1,85,dtype=torch.float32),blank(1,85,1024),blank(1,85,1024,dtype=torch.float32))
++ a._step_state=host;a.resources=NS(state=host)
++ v=a.values={k:t.clone()for k,t in tables.items()}
++ for k in (*POOLS,'state_meta','state_tokens'):v[k]=host[k][0].clone().fill_(55)
++ v.update(active_widths=blank(16),accepted_counts=blank(16),target_sampled_ids=blank(96,8),accepted_ids=blank(16,6),
++          draft_ids=blank(16,5),last_sampled=blank(16),anchor_ids=blank(16))
++ return a
++stats=collections.Counter()
++inputs=json.load(open('inputs.json'))
++def reject(f):
++ try:f()
++ except RuntimeError:stats['rejected']+=1
++ else:raise AssertionError("fault missed")
++def execute(tape):
++ a=new_state()
++ h=a.resources.state;v=a.values
++ leases=Reservations(a.context)
++ owners={};prev=None;seen=set()
++ for wave,batch in tape:
++    live={k for k,s,g in batch}
++    for k in set(owners)-live:
++        s=owners.pop(k);a.owners[s]=None
++        leases.held.pop(k)
++    rows=[]
++    for k,s,g in batch:
++        _,r,i=k.split('-');j=int(i)*8+int(r)
++        item=inputs[j];key=(k,s,g)
++        q=NS(rid=k,slot=s,generation=g,key=key,bound=k in owners,prompt=item['ids'],computed=len(item['ids'])-1,
++            replay_key=(key,(1.,1.,7148+j)),request_id=k,num_prompt_tokens=len(item['ids']),max_tokens=item['limit'])
++        rows.append(q)
++        if q.bound:assert a.owners[s]==key
++        else:
++            stats['arrivals']+=1
++            if s in seen:stats['reused']+=1
++            seen.add(s)
++            start,size=leases.proposal(q,{name:True for name in live})
++            a.routes.leases[key]=leases.held[k]=(start,size)
++            for name,t in a._page_tables[1:]:
++                t[s].fill_(-1);t[s,:size]=torch.arange(start,start+size)
++            h.meta[0,s,:10].fill_(900);h.tokens[0,s].fill_(777)
++            h.reset_slot(0,s,generation=g)
++            h.initialize_slot(0,s,generation=g,prompt_length=len(q.prompt),anchor_token=q.prompt[-1],position_limit=a.context)
++            m=h.meta[0,s];m[2]=m[3]=q.computed;m[4]=-1;m[STATE_DRAFT_WRITE_START]=q.computed
++            v['state_meta'][s].copy_(m);v['state_tokens'][s].copy_(h.tokens[0,s])
++            for name in POOLS:v[name][5*(s+1):5*(s+2)].fill_(777)
++    refresh(a,rows)
++    check_new(a,rows)
++    for q in rows:
++        if not q.bound:
++            s=q.slot;owners[q.rid]=s;a.owners[s]=q.key
++            for name in POOLS:assert (v[name][5*(s+1):5*(s+2)]==-1).all()
++    binding=tuple(q.replay_key for q in rows)
++    a._upload_tables(binding,prev)
++    a._binding=binding;a.routes.active=tuple(q.key for q in rows)
++    verify_bind(a,rows);check_pages(a,rows)
++    stats['transitions']+=1;stats['rows']+=len(rows)
++    if len(rows)==16:stats['full']+=1
++    if prev and {len(prev),len(rows)}=={13,14}:stats['13_14']+=1
++    if prev:stats['moved']+=sum(key in dict(prev) and prev[i][0]!=key if i<len(prev) else key in dict(prev) for i,(key,_) in enumerate(binding))
++    for i,q in enumerate(rows):
++        assert int(v['sampling_seeds'][i])==q.replay_key[1][-1]
++    for col in ['slot_ids','generations']:
++        assert (v[col][len(rows):]==-1).all()
++    prev=binding
++    if not stats['fault_suite'] and len(rows)==16:
++        for col in ('target_c1a_table','target_c2a_table','draft_table','state_block_table','target_window_table'):
++            t=v[col].view(-1);t[0]+=1
++            verify_bind(a,rows) # previous guard only compared five small controls
++            reject(lambda:check_pages(a,rows));t[0]-=1
++        stats['fault_suite']=1
++        for i,q in enumerate(rows):
++            s=q.slot;g=q.generation
++            for first,used in [(True,1)]+[(False,n)for n in range(1,7)]:
++                pos=999
++                v['active_widths'][i]=1 if first else 6;v['accepted_counts'][i]=used
++                d=v['target_sampled_ids'][6*i:6*i+6];d.fill_(-1);d[:used-1,1]=1;d[used-1,0]=66
++                proposals=torch.arange(11,16,dtype=torch.int32)
++                v['accepted_ids'][i,:used-1]=proposals[:used-1];v['accepted_ids'][i,used-1]=66
++                v['draft_ids'][i]=proposals;v['mtp_token_ids_pool'][5*(s+1):5*(s+2)]=proposals
++                v['state_tokens'][s,1:]=proposals;v['state_tokens'][s,0]=v['last_sampled'][i]=v['anchor_ids'][i]=66
++                v['state_meta'][s,:5]=torch.tensor([1,g,pos+used,pos+used,0])
++                status=lambda:check_commit(v,i,s,g,pos,first)
++                assert status()==pos+used
++                stats['commit_checks']+=1
++                for t in (v['state_meta'][s,2],v['accepted_ids'][i,used-1],v['state_tokens'][s,0],v['state_meta'][s,1]):
++                    t.add_(1);reject(status);t.sub_(1)
++                if not first:
++                    d[0,1]*=-1;reject(status);d[0,1]*=-1
++    if not batch:assert (v['slot_ids']==-1).all()
++for name,tape in json.load(open('bindings.json')).items():execute(tape+[[99999,[]]])
++print('HISTORICAL_BINDINGS',dict(stats),flush=True)
++assert stats['arrivals']==416 and stats['full'] and stats['13_14']
++# 14 -> 13 -> 14 with every removal/reinsertion row, including same-slot replacement.
++for i in range(14):
++ a=[('base-0-'+str(j),j,1) for j in range(14)]
++ b=a[:i]+a[i+1:]
++ c=b+[('base-0-14',i,2)]
++ execute([(1,a),(2,b),(3,c),(4,c[1:]+c[:1]),(5,[])])
++print('PLUS_FORCED',dict(stats),flush=True)
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++
++
++import route_cases
++route_cases.check()
+diff --git a/real_kv_cpu.py b/real_kv_cpu.py
+new file mode 100644
+--- /dev/null
++++ b/real_kv_cpu.py
+@@ -0,0 +1,59 @@
++"""Run with the selected fixture directory. No inference, disk writes or NPU."""
++import os, sys, hashlib, json
++from pathlib import Path
++from types import SimpleNamespace as NS
++root=Path.cwd()
++assert root.name==os.environ["AGENTX_FIXTURE_NAME"] and not os.getenv("TASK_DEVICE")
++assert os.environ["ASCEND_RT_VISIBLE_DEVICES"]=="-1" and os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"]=="0"
++assert (root/'success').exists() and (root/'progress.log').read_text().rstrip().endswith('drained')
++sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
++assert sha(root/'fixed_kv.py')=='b52e376a20372cc52bf52bbc0644abbc05646268b59362ce434ed364801b1938'
++import fixed_kv as f
++import torch
++torch.set_num_threads(1)
++assert Path(f.__file__).resolve()==root/'fixed_kv.py'
++cfg=dict(source=root.name,payload='2d90b9ca189f99802cb7a4fdefd4560d262bf8827ed295d8c27bfa9f7da20dde',index='8e30e302b87bfa010033d238920f3f3edc0639c9953a30afcd7019e09eaadc80')
++snap=root/'snapshot'
++assert sha(root/'frozen.sha256')==cfg['payload'] and sha(snap/'index.json')==cfg['index']
++idx=json.loads((snap/'index.json').read_bytes())
++proof=json.loads((root/'fixed-proof.json').read_bytes())
++assert proof['index']==cfg['index'] and set(proof['receipts'])==set(idx['entries'])
++f.validate(root,cfg,idx)
++layers=[NS(layer_id=i,mode='c2a_full' if i in (2,8,14) else 'other',kv_source=i if i in (2,8,14,20) else None)for i in range(idx['depth'])]
++# Remap across two disjoint pages of the 16-slot fixture. Contaminate all
++# storage first. Restore only the owned ranges. Compare the actual live bytes.
++def restore(n,raw,s,reverse):
++    src={}
++    width=(n+127)//128
++    pages=list(range(1,width+1))
++    if reverse:pages.reverse()
++    ring=[1+3*s+(i%3) for i in range(width)]
++    for layer in range(40):
++        # Own only three real ring pages in this one-owner CPU simulation.
++        # Avoid copying/persisting neighbouring owners' data.
++        src['window',layer]=(torch.full((4,128,1,544),93 if reverse else 8,dtype=torch.uint8),[p-3*s for p in ring])
++    for layer in (2,8,14):src['state_cache_pool',layer]=(torch.full((17,16,1,1024),-333.,dtype=torch.float32),[s+1])
++    for layer in (2,8,14,20):
++        count,stride=(128,58368) if layer==20 else (64,65536)
++        store=torch.full((width+1,stride),172 if reverse else 234,dtype=torch.uint8)
++        for (family,bytes_),base in zip(f.PLANES,(0,320,384)):
++            view=store.as_strided((width+1,count,1,bytes_),(stride,bytes_,bytes_,1),base*count)
++            src[family,layer]=(view,pages)
++    views=list(f.parts(src,layers,n))
++    f.write_live(views,raw)
++    assert all((src['state_cache_pool',layer][0][0]==-333).all() for layer in (2,8,14))
++    assert (src['window',0][0][0]==(93 if reverse else 8)).all()
++    return f.digest(f.read_live(views))
++total=0; slots=set()
++for j,(key,e) in enumerate(sorted(idx['entries'].items())):
++    assert proof['receipts'][key]['entry']==e
++    raw=f.load_checked(snap,e)
++    n=e['identity']['n']
++    assert e['depth']==40 and len(raw)==f.byte_count(40,n)
++    for rev,s in [(False,j%16),(True,(j+9)%16)]:
++        slots.add(s)
++        assert restore(n,raw,s,rev)==e['sha256']
++    total+=len(raw)
++assert total==726990464 and len(slots)==16
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++print(json.dumps(dict(**cfg,mode="CPU live bytes only",requests=len(idx['entries']),bytes=total,slots=len(slots),round_trips=2*len(idx['entries']),npu=False)))
+diff --git a/route_cases.py b/route_cases.py
+new file mode 100644
+--- /dev/null
++++ b/route_cases.py
+@@ -0,0 +1,47 @@
++"""Use real D16 routing classes and strided history upload in the CPU fixture."""
++from wzc_online.route_tables import RoutePlanner
++from wzc_online.worker_routes import TableUpload,NativeRoutes
++from wzc_online.page_lease import remap
++import torch
++def check():
++    span=8192;ctx=span*128
++    planner=RoutePlanner(ctx,16)
++    planner.pooled=True
++    values={'target_c1a_table':torch.zeros(1)}
++    for layer in (2,8,14,20):values['native_history_'+str(layer)]=torch.full((16,span),-8,dtype=torch.int32)
++    values['native_c1a_lookup']=torch.full((6*span+1,),-8,dtype=torch.int32)
++    values['native_direct_complete']=torch.full((16,),-8,dtype=torch.int32)
++    upload=TableUpload(values,[])
++    upload.arrays={k:v.numpy() for k,v in values.items()}
++    upload.stage_only=True;upload.compact_history=True
++    def rec(slot,g,full):
++        owner=('slot-'+str(slot)+'-'+str(g),slot,g)
++        hist=tuple(tuple(range(1+slot*10000+j*200000,1+slot*10000+j*200000+full))for j in range(4))
++        return owner,full*128+63,hist,g
++    a=[rec(i,1,3+i) for i in range(14)]
++    leases={x[0]:(8191+100*i,32)for i,x in enumerate(a)}
++    c=[rec(6,2,9)];leases[c[0][0]]=(16380,32)
++    b=a[:6]+a[7:]
++    d=b+c
++    # Same native page IDs and prompt as the prior owner but a different extent.
++    e=d[:-1]+[rec(6,3,9)];leases[e[-1][0]]=(24574,32)
++    f=[rec(0,4,8191)];leases[f[0][0]]=(32767,8192)
++    checked=0
++    for rows in [a,b,d,e,e[-1:]+e[:-1],[],f,[]]:
++        plan=remap(planner.update(rows),rows,leases,ctx)
++        assert plan.republish
++        NativeRoutes._upload_plan(None,upload,plan)
++        expected={name:torch.zeros_like(v) for name,v in values.items() if name.startswith('native_')}
++        for i,(key,n,hist,epoch) in enumerate(rows):
++            base=leases[key][0]
++            full=n//128
++            expected['native_direct_complete'][i]=full
++            phys=(torch.arange(full)+base)%span
++            for layer,h in zip((2,8,14,20),hist):
++                expected['native_history_'+str(layer)][i,phys]=torch.tensor(h,dtype=torch.int32)
++            expected['native_c1a_lookup'][base:base+full]=torch.tensor(hist[-1])
++        for name,t in expected.items():assert torch.equal(values[name],t),(name,len(rows))
++        assert not planner.update(rows).republish
++        checked+=1
++    print('ROUTE_WRAP_PASS',checked)
++if __name__=='__main__':check()

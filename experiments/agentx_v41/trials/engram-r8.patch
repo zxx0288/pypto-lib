@@ -1,0 +1,233 @@
+--- a/dump/trial/engram_shm.py
++++ b/dump/trial/engram_shm.py
+@@ -79,6 +79,7 @@
+     require(sha(Path(eval.__file__)) == '503615033e4d101abf3406d5a0269ed93dca2fa3a7e171ec49c7ac956880e5bc',
+             'unexpected upstream driver')
+     from scripts.v41_dspark_eval import serving_dump
++    import packed_engram
+     import prefill_scope
+     require(sha(Path(prefill_scope.__file__))==sha(HERE/'prefill_scope.py'),'wrong capture adapter')
+     prefill_scope.install(serving_dump)
+@@ -89,15 +90,18 @@
+             nonlocal ready
+             require(not ready and Path(model_dir).resolve()==DISK and world_size==8 and tables.mode=='device-full','unexpected dump request')
+             print('ENGRAM_LOAD_BEGIN',str(CACHE),sha(HERE/'source.json'),flush=True)
+-            super().__init__(worker,CACHE,tables,world_size=world_size)
++            super().__init__(worker,CACHE,tables,world_size=world_size,packed=True)
+             try:
+                 t=self.telemetry
+                 require(t['storage']=='device' and t['mode']=='device-full' and not t['zero_fill'] and
+                         t['parallel_size']==8 and t['total_bytes_8cards']==202760811264,'incomplete device Engram upload')
++                require(self.scales is None and self.payload is not None
++                        and 2*self.shard_rows == packed_engram.ROWS, 'packed device layout')
++                self.r8_packed=True
+                 verify_files()
+                 ready=True
+                 evidence=dict(run=os.environ['A5_RUN'], source_sha256=sha(HERE/'source.json'),cache=str(CACHE),
+-                              elapsed_sec=t['elapsed_sec'],bytes=t['total_bytes_8cards'],zero_fill=t['zero_fill'])
++                              packed=True,row_bytes=packed_engram.WIDTH,elapsed_sec=t['elapsed_sec'],bytes=t['total_bytes_8cards'],zero_fill=t['zero_fill'])
+                 (HERE/'results'/evidence['run']/'engram.json').write_text(json.dumps(evidence))
+                 print('ENGRAM_LOAD_COMPLETE',evidence['run'],str(CACHE),evidence['source_sha256'],t['elapsed_sec'],flush=True)
+             except BaseException:
+@@ -105,13 +109,17 @@
+                 raise
+     serving_dump.ResidentDeviceEngram=SharedResident
+     try:
+-        rc=eval.main()
++        with packed_engram.scoped(serving_dump,os.environ['EVAL_WORKDIR']) as abi:
++            rc=eval.main()
+         if not rc:
+             require(ready,'shared upload missing')
+             path=Path(os.environ['NATIVE_SNAP'])
+             if not (path/'manifest.json').is_file():
+                 print('NOT_COMPLETE', 'checkpoint' if (path/'_prefill_ckpt/ckpt_meta.pt').exists() else 'no snapshot',flush=True)
+                 return 75
++            require(abi['checked'] and sorted(abi['bound'])==['decode','prefill'],'packed bindings not used')
++            abi.update(tag=os.environ['A5_RUN'],adapter=sha(HERE/'packed_engram.py'))
++            (HERE/'results'/abi['tag']/'packed.json').write_text(json.dumps(abi))
+             m=json.loads((path/'manifest.json').read_bytes())
+             require(m['dump_config']['prompt_sha256']=='872e3eaaa3bddf89b4c9ad0b3d36028e7a95182e6cfa4e9bdfa3fa7e89352ffa'
+                     and m['pool_geometry']['requests_per_rank']==8,'bad source geometry')
+diff --git a/dump/trial/packed_engram.py b/dump/trial/packed_engram.py
+new file mode 100644
+--- /dev/null
++++ b/dump/trial/packed_engram.py
+@@ -0,0 +1,99 @@
++"""Scope the packed device-table ABI to this R8 capture, never to standalone perf."""
++from contextlib import contextmanager
++from pathlib import Path
++import hashlib
++import json
++import os
++
++RESOURCE_SHA = "2201ebd6626824b63effa35c1207c2eeb64f0d148daf315ce0ccd39586ed42c3"
++IO_SHA = "30981679a1430e73b51d6428587e3b4939006483020a5f4e163952ec7917908b"
++ROWS, WIDTH = 96_004_172, 264
++TOTAL = ROWS * WIDTH * 8
++PROGRAMS = ("v41_prefill_fwd_dspark", "v41_decode_fwd_dspark")
++FIELDS = {"engram_payload", "engram_scales"}
++
++
++def sha(p):
++    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
++
++
++def require(condition, message):
++    if not condition:
++        raise ValueError("R8 packed Engram: " + message)
++
++
++def check_metadata(workdir):
++    root = Path(workdir) / "serving_prebuilt/device-full_tp8"
++    digests = {}
++    for program in PROGRAMS:
++        path = root / program / "compiled/distributed_meta.json"
++        params = json.loads(path.read_bytes())["params"]
++        windows = [p for p in params if p["name"].split("__ssa_")[0] in FIELDS]
++        require(len(windows) == 1, program + " expected one table")
++        p = windows[0]
++        require(p["name"].split("__ssa_")[0] == "engram_payload"
++                and p["shape"] == [ROWS, WIDTH] and p["dtype"] == "uint8"
++                and p["direction"] == "In" and p.get("is_distributed") is True
++                and p["layout"] == "ND", program + " layout")
++        digests[program] = sha(path)
++    return digests
++
++
++def require_packed(names, where):
++    names = tuple(names or ())
++    require(names.count("engram_payload") == 1 and "engram_scales" not in names
++            and {"engram_wkv", "engram_wkv_scale", "engram_weight"} <= set(names),
++            where + " incompatible program parameters")
++
++
++@contextmanager
++def scoped(sd, workdir):
++    """Patch the two versioned binding helpers only inside serving_dump's own scope."""
++    from scripts.v41_dspark_eval import data_io
++    require(sha(data_io.__file__) == IO_SHA and data_io.ENGRAM_ROW_BYTES == WIDTH
++            and data_io.ENGRAM_HEAD_DIM == 256 and data_io.ENGRAM_SCALE_DIM == 8, "loader")
++    meta = check_metadata(workdir)
++    previous = sd._patch_serving_for_eval
++    state = {"metadata": meta, "rows": ROWS, "row_bytes": WIDTH, "checked": False, "bound": []}
++
++    @contextmanager
++    def install(*args, **kwargs):
++        with previous(*args, **kwargs) as build:
++            from pypto_serving.model.deepseek_v41 import resident_resources as rr
++            require(sha(rr.__file__) == RESOURCE_SHA, "unrecognized Serving source")
++            detect, bind = rr._uses_external_engram_windows, rr._bind_engram_window_arguments
++
++            def packed(*groups):
++                require(len(groups) == 3, "expected prefill, target and DSpark")
++                for label, names in zip(("prefill", "target", "DSpark"), groups, strict=True):
++                    require_packed(names, label)
++                state["checked"] = True
++                print("R8_PACKED_ABI", ROWS, WIDTH, os.getenv("A5_RUN", "offline"), flush=True)
++                return True
++
++            def bind_one(arguments, param_names, engram, *, phase):
++                require(state["checked"] and phase in ("prefill", "decode"), "phase")
++                require_packed(param_names, phase)
++                loaded = getattr(engram, "_device_tables", None)
++                require(loaded is not None and getattr(loaded, "r8_packed", False)
++                        and loaded.scales is None and engram.scales is None
++                        and engram.payload is not None and engram.payload is loaded.payload
++                        and "engram_scales" not in arguments, "missing or split device table")
++                arguments["engram_payload"] = loaded.payload
++                if phase not in state["bound"]:
++                    state["bound"].append(phase)
++                    print("R8_PACKED_BOUND", phase, ROWS, WIDTH, flush=True)
++
++            rr._uses_external_engram_windows = packed
++            rr._bind_engram_window_arguments = bind_one
++            try:
++                yield build
++            finally:
++                rr._uses_external_engram_windows = detect
++                rr._bind_engram_window_arguments = bind
++
++    sd._patch_serving_for_eval = install
++    try:
++        yield state
++    finally:
++        sd._patch_serving_for_eval = previous
+--- a/dump/review/check_capture.py
++++ b/dump/review/check_capture.py
+@@ -19,6 +19,11 @@
+     eng=read(out/'engram.json')
+     must(eng['run']==tag and eng['cache']==os.environ['SHARED_MODEL'] and eng['source_sha256']==sha(t/'source.json')
+          and eng['bytes']==202760811264 and not eng['zero_fill'] and eng['elapsed_sec']>0,'real Engram')
++    abi=read(out/'packed.json')
++    must(eng['packed'] and eng['row_bytes']==264 and abi['checked'] and abi['tag']==tag
++         and sorted(abi['bound'])==['decode','prefill'] and abi['rows']==96004172 and abi['row_bytes']==264
++         and abi['adapter']==sha(t/'packed_engram.py')==cfg['entries']['dump']['packed_engram.py']
++         and abi['metadata']==cfg['packed_metadata'],'real packed Engram binding')
+     rec=read(out/'pack-receipt.json')
+     must(rec['tag']==tag and rec['done'] and rec['source_sha256']==sha(t/'pack.json') and rec['frozen_sha256']==sha(t/'frozen.sha256')
+          and rec['total_bytes']==310073494376 and len(rec['files'])==11 and rec['host']=='80','prewarm')
+diff --git a/source/check_abi.py b/source/check_abi.py
+new file mode 100644
+--- /dev/null
++++ b/source/check_abi.py
+@@ -0,0 +1,51 @@
++"""Admission checks on the two frozen graph signatures, no model execution."""
++import ast
++import inspect
++from types import SimpleNamespace
++sys.path.insert(0,str(root/'offline/dump'))
++sys.path.append(str(root/'deps'))
++import packed_engram as packed
++import prefill_scope
++from pypto_serving.model.deepseek_v41 import resident_resources as rr
++names=[]
++for program in packed.PROGRAMS:
++    q=pb/program/'compiled/distributed_meta.json'
++    names.append(tuple(x['name'].split('__ssa_')[0] for x in json.loads(q.read_bytes())['params']))
++lib=Path(os.environ['V41_EVAL_LIB_ROOT'])/'models/deepseek_v4_1_flash/decode_fwd.py'
++target=next(x for x in ast.parse(lib.read_bytes()).body if isinstance(x,ast.FunctionDef) and x.name=='l3_decode_fwd')
++args=tuple(a.arg for a in target.args.args)
++groups=(names[0],args,names[1])
++assert io.ENGRAM_ROW_BYTES==264 and packed.TOTAL==202760811264
++assert 'packed' in inspect.signature(io.ResidentDeviceEngram).parameters
++old_pair=rr._uses_external_engram_windows,rr._bind_engram_window_arguments
++before=sd._patch_serving_for_eval
++prefill_scope.install(sd)
++try:
++    with packed.scoped(sd,d.workdir) as checked:
++        with sd._patch_serving_for_eval(model_dir=d.model_dir,engram_mode='device-full',lm_head_tp=8,engram_tables=None,
++                prepacked_dir=None,prebuilt_dir=pb,prefill_capacity=4096,save_prebuilt=False) as build:
++            assert build==proof['serving_build']
++            assert rr._uses_external_engram_windows(*groups)
++            obj=object()
++            out=SimpleNamespace(r8_packed=True,scales=None,payload=obj)
++            weights=SimpleNamespace(_device_tables=out,scales=None,payload=obj)
++            for ph,keys in (('prefill',names[0]),('decode',args)):
++                fields={}
++                rr._bind_engram_window_arguments(fields,keys,weights,phase=ph)
++                assert fields=={'engram_payload':obj}
++            neg=[]
++            for label,keys in [('split',args+('engram_scales',)),('none',tuple(k for k in args if k!='engram_payload')),
++                               ('duplicate',args+('engram_payload',)),('scale-only',('engram_scales',))]:
++                try: rr._uses_external_engram_windows(names[0],keys,names[1])
++                except ValueError:neg.append(label)
++                else:raise AssertionError(label)
++            try:rr._bind_engram_window_arguments({},args,None,phase='decode')
++            except ValueError:neg.append('no-domain')
++            else:raise AssertionError('no-domain')
++            assert checked['checked'] and checked['bound']==['prefill','decode']
++            proof.update(packed_metadata=checked['metadata'],packed_contract=checked,packed_reject=neg,packed_target_sha=sha(lib))
++finally:
++    sd._patch_serving_for_eval=before
++assert old_pair==(rr._uses_external_engram_windows,rr._bind_engram_window_arguments)
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++print('R8_CONTRACT_OK',proof['packed_contract'],neg)
+--- a/source/probes.py
++++ b/source/probes.py
+@@ -35,3 +35,6 @@
+
+
+ proof['entries']={phase:{i.name:sha(i) for i in (root/'offline'/phase).iterdir() if i.is_file()} for phase in ('dump','perf')}
++
++if 'artifact_sha256' in proof:
++    exec((root/'offline/check_abi.py').read_bytes(), dict(globals()))

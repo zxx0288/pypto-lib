@@ -1,0 +1,553 @@
+diff --git a/engram_shm.py b/engram_shm.py
+new file mode 100644
+--- /dev/null
++++ b/engram_shm.py
+@@ -0,0 +1,137 @@
++"""Single-case EP8 launcher. Only the two real device Engram banks use tmpfs."""
++from contextlib import contextmanager
++import hashlib
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++HERE = Path(__file__).resolve().parent
++SUITE = Path(os.environ['SUITE']).resolve()
++DISK = Path(os.environ['MODEL_PATH'])
++CACHE = Path(os.environ['MODEL_CACHE_PATH'])
++INDEX = 'model.safetensors.index.json'
++INDEX_SHA = '74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8'
++BANKS = {1: ('model-00047-of-00048.safetensors', 384006168),
++         14: ('model-00048-of-00048.safetensors', 384016682)}
++sys.path.insert(0, str(SUITE))
++sys.path.append(str(Path(os.environ["R8ROOT"])/"deps"))
++
++
++def require(ok, msg):
++    if not ok:
++        raise RuntimeError(msg)
++
++
++def sha(path):
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def signature(path):
++    s = path.stat()
++    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
++
++
++def verify_files():
++    """Check the same two file objects that passed a complete cmp before dispatch."""
++    require(Path(os.environ['ENGRAM_MODEL_PATH']) == CACHE == CACHE.resolve(strict=True), 'unexpected Engram cache')
++    require(Path(os.environ['MODEL_DIR']).resolve() == DISK, 'checkpoint path changed')
++    doc = json.loads((HERE/'matched.json').read_bytes())
++    require(doc['source'] == str(DISK) and doc['cache'] == str(CACHE), 'wrong source binding')
++    require(set(doc['shards']) == {name for name, _ in BANKS.values()}, 'wrong shard set')
++    require(sha(CACHE/INDEX) == INDEX_SHA == sha(DISK/INDEX), 'checkpoint index mismatch')
++    require(subprocess.check_output(['findmnt','-n','-T',str(CACHE),'-o','FSTYPE'], text=True).strip() == 'tmpfs',
++            'cache is not resident on tmpfs')
++    for name, record in doc['shards'].items():
++        path = CACHE/name
++        require(path.resolve(strict=True) == path and path.stat().st_dev == CACHE.stat().st_dev
++                and path.stat().st_uid == 0 and not path.stat().st_mode & 0o222, 'not a read-only shared file')
++        require(record['cmp_exit'] == 0 and record['bytes'] == path.stat().st_size
++                and signature(DISK/name) == record['disk'] and signature(path) == record['cache'],
++                'file replaced or changed since comparison: ' + name)
++
++
++def describe_banks():
++    """Validate offsets, shapes and dtypes with the original loader, without reading tensor bodies."""
++    from scripts.v41_dspark_eval.data_io import _engram_checkpoint_spans
++    spans = _engram_checkpoint_spans(CACHE)
++    rows = []
++    for key, field, width in [('engram_payload','weight',256), ('engram_scales','scale',8)]:
++        for (layer, (name, expected)), (file, start, count) in zip(BANKS.items(),spans[key],strict=True):
++            require(file == CACHE/name and count == expected, 'wrong shard geometry')
++            rows.append(dict(tensor=f'layers.{layer}.engram.embed.{field}', path=str(file),
++                             offset=start, bytes=count*width, rows=count, width=width))
++    return dict(model_dir=str(DISK), engram_model_dir=str(CACHE), index_sha256=INDEX_SHA,
++                comparison_sha256=sha(HERE/'matched.json'), spans=rows,
++                tensor_bytes=sum(item['bytes'] for item in rows))
++
++
++def run():
++    require(sys.argv[1:2] == ['dump'], 'only the frozen one-case dump entry is allowed')
++    if not os.environ.get('V41_EVAL_LOG_FILE'):
++        from scripts.v41_dspark_eval.terminal import launch
++        return launch(Path(__file__).resolve(),sys.argv[1:])
++    verify_files()
++    from scripts.v41_dspark_eval import eval, runtime
++    receipt = describe_banks()
++    require(receipt == json.loads((HERE/'source.json').read_bytes()), 'Engram spans changed')
++    require(sha(Path(eval.__file__)) == '503615033e4d101abf3406d5a0269ed93dca2fa3a7e171ec49c7ac956880e5bc',
++            'unexpected upstream driver')
++    from scripts.v41_dspark_eval import serving_dump
++    import packed_engram
++    import prefill_scope
++    require(sha(Path(prefill_scope.__file__))==sha(HERE/'prefill_scope.py'),'wrong capture adapter')
++    prefill_scope.install(serving_dump)
++    original=serving_dump.ResidentDeviceEngram
++    ready=False
++    class SharedResident(original):
++        def __init__(self,worker,model_dir,tables,*,world_size):
++            nonlocal ready
++            require(not ready and Path(model_dir).resolve()==DISK and world_size==8 and tables.mode=='device-full','unexpected dump request')
++            print('ENGRAM_LOAD_BEGIN',str(CACHE),sha(HERE/'source.json'),flush=True)
++            super().__init__(worker,CACHE,tables,world_size=world_size,packed=True)
++            try:
++                t=self.telemetry
++                require(t['storage']=='device' and t['mode']=='device-full' and not t['zero_fill'] and
++                        t['parallel_size']==8 and t['total_bytes_8cards']==202760811264,'incomplete device Engram upload')
++                require(self.scales is None and self.payload is not None
++                        and 2*self.shard_rows == packed_engram.ROWS, 'packed device layout')
++                self.r8_packed=True
++                verify_files()
++                ready=True
++                evidence=dict(run=os.environ['A5_RUN'], source_sha256=sha(HERE/'source.json'),cache=str(CACHE),
++                              packed=True,row_bytes=packed_engram.WIDTH,elapsed_sec=t['elapsed_sec'],bytes=t['total_bytes_8cards'],zero_fill=t['zero_fill'])
++                (HERE/'results'/evidence['run']/'engram.json').write_text(json.dumps(evidence))
++                print('ENGRAM_LOAD_COMPLETE',evidence['run'],str(CACHE),evidence['source_sha256'],t['elapsed_sec'],flush=True)
++            except BaseException:
++                self.close()
++                raise
++    serving_dump.ResidentDeviceEngram=SharedResident
++    try:
++        with packed_engram.scoped(serving_dump,os.environ['EVAL_WORKDIR']) as abi:
++            rc=eval.main()
++        if not rc:
++            require(ready,'shared upload missing')
++            path=Path(os.environ['NATIVE_SNAP'])
++            if not (path/'manifest.json').is_file():
++                print('NOT_COMPLETE', 'checkpoint' if (path/'_prefill_ckpt/ckpt_meta.pt').exists() else 'no snapshot',flush=True)
++                return 75
++            require(abi['checked'] and sorted(abi['bound'])==['decode','prefill'],'packed bindings not used')
++            abi.update(tag=os.environ['A5_RUN'],adapter=sha(HERE/'packed_engram.py'))
++            (HERE/'results'/abi['tag']/'packed.json').write_text(json.dumps(abi))
++            m=json.loads((path/'manifest.json').read_bytes())
++            require(m['dump_config']['prompt_sha256']=='872e3eaaa3bddf89b4c9ad0b3d36028e7a95182e6cfa4e9bdfa3fa7e89352ffa'
++                    and m['pool_geometry']['requests_per_rank']==8,'bad source geometry')
++            print('R8_CAPTURED',m['snapshot_id'],sha(path/'manifest.json'),flush=True)
++        return rc
++    finally:
++        serving_dump.ResidentDeviceEngram=original
++
++if __name__ == '__main__':
++    if sys.argv[1:] == ['--source-metadata']:
++        require(not os.environ.get('TASK_DEVICE'), 'source inspection before queueing only')
++        verify_files()
++        print(json.dumps(describe_banks(), sort_keys=True, indent=2))
++    else:
++        raise SystemExit(run())
+diff --git a/packed_engram.py b/packed_engram.py
+new file mode 100644
+--- /dev/null
++++ b/packed_engram.py
+@@ -0,0 +1,101 @@
++"""Scope the packed device-table ABI to this R8 capture, never to standalone perf."""
++from contextlib import contextmanager
++from pathlib import Path
++import hashlib
++import json
++import os
++
++RESOURCE_SHA = "2201ebd6626824b63effa35c1207c2eeb64f0d148daf315ce0ccd39586ed42c3"
++IO_SHA = "30981679a1430e73b51d6428587e3b4939006483020a5f4e163952ec7917908b"
++ROWS, WIDTH = 96_004_172, 264
++TOTAL = ROWS * WIDTH * 8
++PROGRAMS = ("v41_prefill_fwd_dspark", "v41_decode_fwd_dspark")
++FIELDS = {"engram_payload", "engram_scales"}
++
++
++def sha(p):
++    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
++
++
++def require(condition, message):
++    if not condition:
++        raise ValueError("R8 packed Engram: " + message)
++
++
++def check_metadata(workdir):
++    root = Path(workdir) / "serving_prebuilt/device-full_tp8"
++    digests = {}
++    for program in PROGRAMS:
++        path = root / program / "compiled/distributed_meta.json"
++        params = json.loads(path.read_bytes())["params"]
++        windows = [p for p in params if p["name"].split("__ssa_")[0] in FIELDS]
++        require(len(windows) == 1, program + " expected one table")
++        p = windows[0]
++        require(p["name"].split("__ssa_")[0] == "engram_payload"
++                and p["shape"] == [ROWS, WIDTH] and p["dtype"] == "uint8"
++                and p["direction"] == "In" and p.get("is_distributed") is True
++                and p["layout"] == "ND", program + " layout")
++        digests[program] = sha(path)
++    return digests
++
++
++def require_packed(names, where):
++    names = tuple(names or ())
++    require(names.count("engram_payload") == 1 and "engram_scales" not in names
++            and {"engram_wkv", "engram_wkv_scale", "engram_weight"} <= set(names),
++            where + " incompatible program parameters")
++
++
++@contextmanager
++def scoped(sd, workdir):
++    """Patch the two versioned binding helpers only inside serving_dump's own scope."""
++    from scripts.v41_dspark_eval import data_io
++    require(sha(data_io.__file__) == IO_SHA and data_io.ENGRAM_ROW_BYTES == WIDTH
++            and data_io.ENGRAM_HEAD_DIM == 256 and data_io.ENGRAM_SCALE_DIM == 8, "loader")
++    meta = check_metadata(workdir)
++    previous = sd._patch_serving_for_eval
++    state = {"metadata": meta, "rows": ROWS, "row_bytes": WIDTH, "checked": False, "bound": []}
++
++    @contextmanager
++    def install(*args, **kwargs):
++        # Install before serving_dump captures the factory for mapped EP8 files.
++        from worker_compat import use_persistent_worker
++        with use_persistent_worker(), previous(*args, **kwargs) as build:
++            from pypto_serving.model.deepseek_v41 import resident_resources as rr
++            require(sha(rr.__file__) == RESOURCE_SHA, "unrecognized Serving source")
++            detect, bind = rr._uses_external_engram_windows, rr._bind_engram_window_arguments
++
++            def packed(*groups):
++                require(len(groups) == 3, "expected prefill, target and DSpark")
++                for label, names in zip(("prefill", "target", "DSpark"), groups, strict=True):
++                    require_packed(names, label)
++                state["checked"] = True
++                print("R8_PACKED_ABI", ROWS, WIDTH, os.getenv("A5_RUN", "offline"), flush=True)
++                return True
++
++            def bind_one(arguments, param_names, engram, *, phase):
++                require(state["checked"] and phase in ("prefill", "decode"), "phase")
++                require_packed(param_names, phase)
++                loaded = getattr(engram, "_device_tables", None)
++                require(loaded is not None and getattr(loaded, "r8_packed", False)
++                        and loaded.scales is None and engram.scales is None
++                        and engram.payload is not None and engram.payload is loaded.payload
++                        and "engram_scales" not in arguments, "missing or split device table")
++                arguments["engram_payload"] = loaded.payload
++                if phase not in state["bound"]:
++                    state["bound"].append(phase)
++                    print("R8_PACKED_BOUND", phase, ROWS, WIDTH, flush=True)
++
++            rr._uses_external_engram_windows = packed
++            rr._bind_engram_window_arguments = bind_one
++            try:
++                yield build
++            finally:
++                rr._uses_external_engram_windows = detect
++                rr._bind_engram_window_arguments = bind
++
++    sd._patch_serving_for_eval = install
++    try:
++        yield state
++    finally:
++        sd._patch_serving_for_eval = previous
+diff --git a/prefill_scope.py b/prefill_scope.py
+new file mode 100644
+--- /dev/null
++++ b/prefill_scope.py
+@@ -0,0 +1,116 @@
++"""Capture-only prefill import scope. No effect on the standalone performance driver.
++Extracted from pypto-serving e81739e npu_runner.py, SHA256 6d16847cd6d21083d15fd816d8c797e7f44356b3ea0b67e0e60fd7eab2e1448e.
++"""
++import contextlib, hashlib, os, sys, types
++from pathlib import Path
++_MOE_TOKENS_DEPENDENT_MODULES = (
++    "gate",
++    "hc",
++    "expert_routed",
++    "expert_shared",
++    "mega_moe",
++    "decode_moe",
++    "dspark_attn",
++    "dspark_drafter",
++    "prefill_moe",
++    "prefill_layer",
++    "prefill_fwd",
++)
++
++
++def compile_prefill_fwd(compiler, lib_root, topology, *, dspark=False):
++    """Compile the lib's complete CED prefill at the serving row capacity."""
++    decode_topology = SegmentTopology.for_decode(
++        tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
++    )
++    load_segment_modules(lib_root, decode_topology)
++    prefill_moe_tokens = topology.local_capacity
++    config = sys.modules["config"]
++    previous_moe_tokens = config.MOE_TOKENS
++    package = "models.deepseek_v4_1_flash"
++    saved_modules: dict[str, object] = {}
++    if prefill_moe_tokens != previous_moe_tokens:
++        for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
++            for mod_name in (short_name, f"{package}.{short_name}"):
++                if mod_name in sys.modules:
++                    saved_modules[mod_name] = sys.modules.pop(mod_name)
++    previous_argv = sys.argv[:]
++    try:
++        sys.argv = [previous_argv[0], "--tp", str(topology.tp),
++                    "--lm-head-tp", str(topology.lm_head_tp),
++                    "--ep", str(topology.world),
++                    "--dp", str(topology.dp), "--capacity", str(topology.local_capacity),
++                    "--max-requests", str(_MAX_REQUESTS_PER_DP)]
++        module = importlib.import_module("models.deepseek_v4_1_flash.prefill_fwd")
++        if (module.CAPACITY, module.RANKS) != (topology.local_capacity, topology.world):
++            raise ValueError("lib prefill_fwd was imported for another capacity or EP topology")
++        if getattr(module, "PREFILL_REQUEST_CAPACITY", _MAX_REQUESTS_PER_DP) != _MAX_REQUESTS_PER_DP:
++            raise ValueError("lib prefill_fwd request capacity disagrees with the serving ABI")
++        if module.MOE_TOKENS != prefill_moe_tokens:
++            raise ValueError(
++                f"lib prefill MoE extent {module.MOE_TOKENS} disagrees with expected {prefill_moe_tokens}"
++            )
++        entry = module.l3_prefill_fwd_dspark if dspark else module.l3_prefill_fwd
++        name = "v41_prefill_fwd_dspark" if dspark else "v41_prefill_fwd"
++        with _engram_projection_codegen():
++            return compiler.compile(name, entry), tuple(entry.param_names)
++    finally:
++        sys.argv = previous_argv
++        if prefill_moe_tokens != previous_moe_tokens:
++            config.set_moe_tokens(previous_moe_tokens)
++            for short_name in _MOE_TOKENS_DEPENDENT_MODULES:
++                for mod_name in (short_name, f"{package}.{short_name}"):
++                    if mod_name in saved_modules:
++                        sys.modules[mod_name] = saved_modules[mod_name]
++                    else:
++                        sys.modules.pop(mod_name, None)
++
++
++
++def sha(p):
++    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
++
++def install(sd):
++    original=sd._patch_serving_for_eval
++    @contextlib.contextmanager
++    def scope(*args,**kw):
++        with original(*args,**kw) as build:
++            from pypto_serving.model.deepseek_v41 import npu_runner as runner, precompile as pc
++            assert sha(runner.__file__)=="30d657e247f3df2ce5b2856f14505ae04125bd87378574a5e3b466c260879a5c"
++            assert sha(pc.__file__)=="89f219c0b52e91624cc3ad067d74b5dab70d4494489935f0090c4034b8131a26"
++            orig=runner.compile_prefill_fwd
++            assert pc.compile_prefill_fwd is orig
++            # Bind to the frozen runner, including eval's original Engram-aware module loader.
++            fn=types.FunctionType(compile_prefill_fwd.__code__,dict(vars(runner),
++                _MOE_TOKENS_DEPENDENT_MODULES=_MOE_TOKENS_DEPENDENT_MODULES))
++            fn.__kwdefaults__=compile_prefill_fwd.__kwdefaults__
++            def checked(compiler,lib_root,topology,*,dspark=False):
++                if not dspark or (topology.dp,topology.world,topology.lm_head_tp,topology.local_capacity)!=(8,8,8,4096):
++                    raise ValueError("unexpected prefill geometry")
++                cfg=sys.modules['config']
++                old=(cfg.MOE_TOKENS,cfg.MOE_RECV_MAX)
++                if old!=(64,512): raise ValueError(f"unexpected decode MoE {old}")
++                print('R8_MOE_SCOPE_BEGIN',sha(__file__),old,topology.local_capacity,flush=True)
++                try:
++                    return fn(compiler,lib_root,topology,dspark=dspark)
++                finally:
++                    if (cfg.MOE_TOKENS,cfg.MOE_RECV_MAX)!=old:
++                        raise ValueError('Decode extent was not restored')
++                    print('R8_MOE_SCOPE_RESTORED',sha(__file__),old,flush=True)
++            runner.compile_prefill_fwd=pc.compile_prefill_fwd=checked
++            try:
++                yield build
++            finally:
++                runner.compile_prefill_fwd=pc.compile_prefill_fwd=orig
++    sd._patch_serving_for_eval=scope
++
++if __name__=='__main__':
++    assert __debug__ and not os.getenv('TASK_DEVICE') and not os.getenv('A5_RUN')
++    assert sys.argv[1]=='dump' and '--ep8-perf' in sys.argv and '--precompile-only' in sys.argv
++    sys.path.insert(0,os.environ['SUITE'])
++    if not os.getenv('V41_EVAL_LOG_FILE'):
++        from scripts.v41_dspark_eval.terminal import launch
++        raise SystemExit(launch(Path(__file__).resolve(),sys.argv[1:]))
++    from scripts.v41_dspark_eval import eval as driver, serving_dump as sd
++    install(sd)
++    raise SystemExit(driver.main())
+diff --git a/verify.py b/verify.py
+new file mode 100644
+--- /dev/null
++++ b/verify.py
+@@ -0,0 +1,115 @@
++"""CPU-only replay of the EP8 prepacked factory wiring. No allocation or task."""
++from pathlib import Path
++import ast, os, sys, json, functools, inspect, hashlib
++from unittest.mock import patch, MagicMock
++from types import SimpleNamespace
++assert __debug__ and not os.getenv("TASK_DEVICE") and not os.getenv("A5_RUN")
++here=Path(__file__).resolve().parent
++root=Path(os.environ['R8ROOT'])
++sys.path[:0]=[str(here),os.environ['SUITE']]
++sys.path.append(str(root/'deps'))
++from scripts.v41_dspark_eval import eval as e, serving_dump as sd
++import torch, packed_engram, prefill_scope, worker_compat
++proof=json.loads((root/'offline/verified.json').read_bytes())
++args=e.build_parser().parse_args(proof['dump'])
++e.configure_versions(args,{})
++sd._ensure_serving_importable(args.serving_dir,args.workdir)
++from pypto.runtime import DistributedWorker as DW
++from pypto_serving.model.deepseek_v41 import resident_resources as rr
++prefill_scope.install(sd)
++old_factory=rr.make_segment_worker
++constructor=inspect.signature(DW.__init__)
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++calls=[]
++class Boundary(Exception):pass
++@functools.wraps(DW.__init__)
++def check_init(*a,**kw):
++    constructor.bind(*a,**kw)
++    calls.append((a[1],kw))
++    raise Boundary
++programs=[SimpleNamespace(compiled=object()) for _ in range(3)]
++config=object()
++extra=tuple(object() for i in range(11))
++backing=(object(),object())
++mapped=MagicMock()
++mapped.inherited_host_tensors.return_value=extra
++def capture(self,**kwargs):
++    kwargs['worker_factory'](programs,config,backing)
++def session():
++    return sd._patch_serving_for_eval(model_dir=args.model_dir,engram_mode='device-full',engram_tables=None,
++        lm_head_tp=8,prepacked_dir=args.prepacked_dir,prebuilt_dir=Path(proof['prebuilt']),prefill_capacity=4096,save_prebuilt=False)
++def reject(task,err):
++    try:task()
++    except err as ex:return str(ex)
++    raise AssertionError('negative case was not rejected')
++with patch.object(DW,'__init__',check_init),patch.object(rr.V41ResidentResources,'__init__',capture), \
++     patch.object(sd,'MappedPrepackedFiles',return_value=mapped), patch.object(sd,'validate_prepacked_model'):
++    with session():
++        msg=reject(rr.V41ResidentResources,TypeError)
++        assert 'reset_persistent_windows' in msg and not calls,msg
++    print('ORIGINAL_FAILED_BEFORE_DEVICE',msg)
++    assert rr.make_segment_worker is old_factory
++    with packed_engram.scoped(sd,args.workdir) as audit:
++        with session() as build:
++            assert build==proof['serving_build']
++            reject(rr.V41ResidentResources,Boundary)
++            assert calls==[([p.compiled for p in programs],dict(config=config,persistent=True,
++                              window_sources=None,inherited_host_tensors=extra+backing))]
++            names=[]
++            for name in packed_engram.PROGRAMS:
++                path=Path(proof['prebuilt'])/name/'compiled/distributed_meta.json'
++                names.append(tuple(q['name'].split('__ssa_')[0] for q in json.loads(path.read_bytes())['params']))
++            lib=Path(os.environ['V41_EVAL_LIB_ROOT'])/'models/deepseek_v4_1_flash/decode_fwd.py'
++            node=next(n for n in ast.parse(lib.read_bytes()).body if isinstance(n,ast.FunctionDef) and n.name=='l3_decode_fwd')
++            target=tuple(a.arg for a in node.args.args)
++            assert rr._uses_external_engram_windows(names[0],target,names[1])
++            payload=object()
++            wt=SimpleNamespace(payload=payload,scales=None,_device_tables=SimpleNamespace(payload=payload,scales=None,r8_packed=True))
++            for ph,fields in [('prefill',names[0]),('decode',target)]:
++                values={}
++                rr._bind_engram_window_arguments(values,fields,wt,phase=ph)
++                assert values=={'engram_payload':payload}
++            assert sorted(audit['bound'])==['decode','prefill']
++            reject(lambda:rr._uses_external_engram_windows(names[0],target+('engram_scales',),names[1]),ValueError)
++        assert rr.make_segment_worker is old_factory
++    # Exercise the actual serving segment methods with just the hardware boundary mocked.
++    seen=[]
++    def fake_init(self,*a,**kw):
++        constructor.bind(self,*a,**kw)
++        self._persistent=kw['persistent']
++    def stop_before_launch(api):
++        sig=inspect.signature(getattr(DW,api))
++        def invoke(self,*a,**kw):
++            sig.bind(self,*a,**kw)
++            assert self._reset_persistent_windows is False and self._persistent
++            seen.append(api)
++            return 'ticket'
++        return invoke
++    with worker_compat.use_persistent_worker(), patch.object(DW,'__init__',fake_init), patch.object(DW,'run',stop_before_launch('run')), patch.object(DW,'submit',stop_before_launch('submit')):
++        engine=rr.make_segment_worker(programs,config)
++        pf=SimpleNamespace(worker=engine,failed=False,program=programs[0],param_names=(),run_config=config,
++                           residual=object(),pre_mix=object(),_build_arguments=lambda **kw:{})
++        dec=SimpleNamespace(worker=engine,failed=False,program=programs[1],param_names=(),run_config=config,
++                            topology=SimpleNamespace(dp=8,capacity=8),counts_are_tensor=True,arguments={})
++        state=rr.PrefillForwardSegment.run(pf)
++        assert rr.PrefillForwardSegment.submit(pf)=='ticket'
++        assert rr.DecodeForwardSegment.run(dec,state,group_counts=[8]*8) is state
++        assert seen==['run','submit','run'] and engine._reset_persistent_windows is False
++        reject(lambda:setattr(engine,'_reset_persistent_windows',True),RuntimeError)
++        engine._persistent=False
++        reject(lambda:rr.PrefillForwardSegment.run(pf),RuntimeError)
++        reject(lambda:rr.DecodeForwardSegment.run(dec,state,group_counts=[8]*8),RuntimeError)
++        print('SEGMENT_CHECK_OK',seen,'reset and nonpersistent workers rejected')
++    with patch.object(worker_compat,'DRIVER','0'*64):
++        with packed_engram.scoped(sd,args.workdir):
++            reject(lambda:session().__enter__(),RuntimeError)
++    assert rr.make_segment_worker is old_factory
++    with worker_compat.use_persistent_worker():
++        with patch.object(DW,'__init__',side_effect=TypeError('internal failure')) as test:
++            assert reject(lambda:rr.make_segment_worker(programs,config),TypeError)=='internal failure'
++            assert test.call_count==1
++    assert rr.make_segment_worker is old_factory
++assert mapped.inherited_host_tensors.call_count==2 and mapped.close.call_count==2
++assert not hasattr(torch,'npu') or not torch.npu.is_initialized()
++print('R8_FACTORY_OK',len(calls),len(calls[0][1]['inherited_host_tensors']),audit['bound'],'unchanged metadata',audit['metadata']==proof['packed_metadata'])
++print('NO_DEVICE, REJECTED stale hash, split layout, no TypeError retry')
+diff --git a/worker_compat.py b/worker_compat.py
+new file mode 100644
+--- /dev/null
++++ b/worker_compat.py
+@@ -0,0 +1,59 @@
++"""R8 capture-only bridge for pypto-serving e4173a7b and PyPTO 9cdff3ec."""
++from contextlib import contextmanager
++from inspect import getsourcefile, signature
++from pathlib import Path
++import hashlib
++
++DRIVER = "f7333628a00fab7f1142bca5aa7c4c85c81cdd7d4c9992341ab304095da296c6"
++RESOURCES = "2201ebd6626824b63effa35c1207c2eeb64f0d148daf315ce0ccd39586ed42c3"
++
++
++def _check_file(f, expected):
++    if not f or hashlib.sha256(Path(f).read_bytes()).hexdigest() != expected:
++        raise RuntimeError("R8 runtime source does not match the checked version")
++
++
++@contextmanager
++def use_persistent_worker():
++    from pypto.runtime import DistributedWorker
++    from pypto_serving.model.deepseek_v41 import resident_resources as rr
++
++    _check_file(rr.__file__, RESOURCES)
++    _check_file(getsourcefile(DistributedWorker), DRIVER)
++    ctor = signature(DistributedWorker.__init__)
++    # This pinned runtime keeps persistent windows across launch boundaries.
++    # It accepts neither the old reset keyword nor the old reset hook.
++    if ("persistent" not in ctor.parameters or "reset_persistent_windows" in ctor.parameters
++            or hasattr(DistributedWorker, "_reset_persistent_domains")):
++        raise RuntimeError("Unexpected persistent window contract")
++
++    class SegmentWorker(DistributedWorker):
++        # The original serving segments check the legacy attribute and set
++        # it to False around run/submit. This version never resets windows.
++        @property
++        def _reset_persistent_windows(self):
++            if not self._persistent:
++                raise RuntimeError("The segment requires a persistent worker")
++            return False
++
++        @_reset_persistent_windows.setter
++        def _reset_persistent_windows(self, enabled):
++            if enabled is not False or not self._persistent:
++                raise RuntimeError("Window reset is unsupported by the pinned runtime")
++
++    previous = rr.make_segment_worker
++
++    def create(programs, run_config, inherited_host_tensors=(), *, window_sources=None):
++        items = [program.compiled for program in programs]
++        options = dict(config=run_config, persistent=True, window_sources=window_sources,
++                       inherited_host_tensors=inherited_host_tensors)
++        ctor.bind(None, items, **options)
++        print("R8_WORKER_API persistent=1", len(items), len(inherited_host_tensors), flush=True)
++        # Never retry a partially initialized worker on TypeError.
++        return SegmentWorker(items, **options)
++
++    rr.make_segment_worker = create
++    try:
++        yield
++    finally:
++        rr.make_segment_worker = previous

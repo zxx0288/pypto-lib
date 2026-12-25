@@ -1,0 +1,17 @@
+--- a/models/deepseek_v4_1_flash_pd6/markov.py
++++ b/models/deepseek_v4_1_flash_pd6/markov.py
+@@ -44,9 +44,12 @@
+ COMPACT_LANES_TILE = 64
+ COMPACT_ITEMS_TILE = 8
+
+-# Split-N TopK saturates all 64 AIVs at small DECODE_BATCH (strict net win for B <= 16).
++# Unsorted shard candidates go straight into the Markov CDF. Changing
++# the partition permutes token intervals even with identical logits and seed.
++# Keep EP8 TP1 K5 on the same four vocabulary partitions across small graphs.
+ if DECODE_BATCH <= 16:
+-    SPLIT_N_SHARDS = min(8, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
++    shard_limit = 4 if (EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 1, 5) else 8
++    SPLIT_N_SHARDS = min(shard_limit, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
+     while 64 % SPLIT_N_SHARDS != 0:
+         SPLIT_N_SHARDS -= 1
+ else:

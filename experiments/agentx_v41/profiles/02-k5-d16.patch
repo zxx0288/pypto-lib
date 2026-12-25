@@ -1,0 +1,229 @@
+diff --git a/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py b/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py
+--- a/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py
++++ b/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py
+@@ -60,7 +60,7 @@
+         platform = "a5"
+         request = {
+             "model": "DeepseekV41ForCausalLM", "ranks": V41NativeW13.RANKS,
+-            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 10, "draft_tokens": 5,
++            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 16, "draft_tokens": 5,
+             "engram_table_rows": [], "packed_routed_weights": False,
+         }
+     pointer = json.loads((directory / "kernel.json").read_text())
+diff --git a/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/prepare_v41.py b/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/prepare_v41.py
+--- a/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/prepare_v41.py
++++ b/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/prepare_v41.py
+@@ -26,7 +26,7 @@
+         raise ValueError(f"Unknown routed W13 layout {layout!r}")
+     argv = sys.argv
+     try:
+-        sys.argv = [argv[0], "--ep", "8", "--cp", "1", "--lm-head-tp", "1", "--decode-batch", "10"]
++        sys.argv = [argv[0], "--ep", "8", "--cp", "1", "--lm-head-tp", "1", "--decode-batch", "16"]
+         import config as model
+
+         if Path(model.__file__).resolve().parent != MODEL_DIR:
+@@ -52,7 +52,7 @@
+     draft = fused.draft
+     if (
+         (model.EP_SIZE, model.CP_SIZE, model.LM_HEAD_TP_SIZE, model.DECODE_BATCH, model.DSPARK_SPEC_TOKENS)
+-        != (8, 1, 1, 10, 5)
++        != (8, 1, 1, 16, 5)
+         or (target.WEIGHT_BANK_SIZE, target.N_LOCAL_EXPERTS) != (40, 48)
+         or (draft.DRAFT_WEIGHT_BANK_SIZE, draft.N_LOCAL_EXPERTS) != (3, 16)
+         or target.NATIVE_W13 != (layout == "native_w13")
+diff --git a/models/deepseek_v4_1_flash_pd6/decode_fwd.py b/models/deepseek_v4_1_flash_pd6/decode_fwd.py
+--- a/models/deepseek_v4_1_flash_pd6/decode_fwd.py
++++ b/models/deepseek_v4_1_flash_pd6/decode_fwd.py
+@@ -112,11 +112,11 @@
+ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
+ NATIVE_W13 = _shape_options.routed_w13_layout == "native_w13"
+ if NATIVE_W13 and (
+-    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE, C.DECODE_BATCH, C.DECODE_SEQ) != (8, 1, 1, 10, 6)
+-    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_TOKENS) != (40, 48, 6, 64)
++    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE, C.DECODE_BATCH, C.DECODE_SEQ) != (8, 1, 1, 16, 6)
++    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_TOKENS) != (40, 48, 6, 96)
+     or _shape_options.packed_routed_weights or PACK_ROUTED_WEIGHTS or _replay_shapes
+ ):
+-    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with 10 x 6 rows padded to 64 and unpanelled W2")
++    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with 16 x 6 rows and unpanelled W2")
+ W1_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W1_PACKED_ROWS // PANEL_ROWS
+ W2_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W2_PACKED_ROWS // PANEL_ROWS
+ W3_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W3_PACKED_ROWS // PANEL_ROWS
+diff --git a/models/deepseek_v4_1_flash_pd6/decode_fwd_dspark.py b/models/deepseek_v4_1_flash_pd6/decode_fwd_dspark.py
+--- a/models/deepseek_v4_1_flash_pd6/decode_fwd_dspark.py
++++ b/models/deepseek_v4_1_flash_pd6/decode_fwd_dspark.py
+@@ -294,7 +294,7 @@
+     lm_head(
+         markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits[:markov_panel_rows, :],
+         markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
+-        rank, MARKOV_MAX_LOGIT_ROWS,
++        rank, MARKOV_MAX_LOGIT_ROWS, small_decode_tile=True,
+     )
+     live_proposal_rows = submitted_requests * MARKOV_DSPARK_QUERY_WIDTH
+     markov_overlap_end = pl.min(markov_panel_rows, MARKOV_COMPACT_ROWS)
+@@ -415,20 +415,15 @@
+     sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
+     hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, worker_limit=64)
+     sample_logits = sample_logits_buf[:TARGET_ROWS, :]
+-    if head_rows < TARGET_ROWS:
+-        sample_logits = pad_logits(sample_logits, head_rows, TARGET_ROWS, ordered=False)
+     lm_head(
+         sample_normalized, lm_head_weight, sample_row_indices, sample_logits_buf[:head_rows, :],
+         sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
+-        rank, PADDED_ROWS,
+-    )
+-    sample_overlap_end = pl.min(head_rows, TARGET_ROWS)
+-    if submitted_rows < sample_overlap_end:
+-        sample_logits = pad_logits(sample_logits, submitted_rows, sample_overlap_end, ordered=True)
++        rank, PADDED_ROWS, small_decode_tile=True,
++    )
+     dspark_rejection_sample(
+         sample_logits, proposals, active_widths, sampling_temperatures, sampling_top_ps,
+         sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
+-        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
++        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids, submitted_rows,
+     )
+     target_hidden = decode_accept(
+         slot_ids, generations, active_widths, target_sampled_ids,
+@@ -621,7 +616,7 @@
+     rank: pl.Scalar[pl.INT32],
+ ) -> None:
+     """Bind rank-local launch counts and separate native Engram tables for the TP1 KERNEL ABI."""
+-    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and TARGET_ROWS == 60 and PADDED_ROWS == 64, "Expected EP8 TP1 and 60 rows padded to 64")
++    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and TARGET_ROWS == 96 and PADDED_ROWS == 96, "Expected EP8 TP1 and 96 rows")
+     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
+     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
+     _decode_fwd_dspark_body(
+diff --git a/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp b/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+--- a/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -3966,7 +3966,7 @@
+         native_w13 != (dimension(args, kFirstWeightArg + 4, 1) == 1))
+         trap();
+     if (native_w13) {
+-        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 64 ||
++        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 96 ||
+             dimension(args, kFirstWeightArg + 2, 0) != 48 ||
+             dimension(args, kFirstWeightArg + 4, 0) != 48 || dimension(args, kFirstWeightArg + 4, 2) != 128 ||
+             dimension(args, kFirstWeightArg, 2) != 128 || dimension(args, kFirstWeightArg + 2, 2) != 128)
+diff --git a/models/deepseek_v4_1_flash_pd6/lm_head.py b/models/deepseek_v4_1_flash_pd6/lm_head.py
+--- a/models/deepseek_v4_1_flash_pd6/lm_head.py
++++ b/models/deepseek_v4_1_flash_pd6/lm_head.py
+@@ -68,7 +68,7 @@
+ LM_HEAD_LOCAL_K_TILE = 256
+ LM_HEAD_LOCAL_WIDE_K_TILE = 128
+ LM_HEAD_LOCAL_EPILOGUE_M_TILE = 32
+-LM_HEAD_LOCAL_SLOT_BYTES = {rows: rows * LM_HEAD_N_TILE * 2 for rows in (32, 48, 64, 96, 128, 192, 256)}
++LM_HEAD_LOCAL_SLOT_BYTES = {rows: rows * LM_HEAD_N_TILE * 2 for rows in (16, 32, 48, 64, 96, 128, 192, 256)}
+ LM_HEAD_RECEIVER_READY = 14
+ LM_HEAD_PUSH_M_TILE = 192
+ LM_HEAD_PUSH_WIDE_M_TILE = 224
+@@ -623,11 +623,17 @@
+     logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+     rank: pl.Scalar[pl.INT32],
+     num_rows: pl.constexpr,
++    small_decode_tile: pl.constexpr = False,
+ ):
+     """Project indexed hidden rows with local or TP-sharded weights."""
+     selected_rows = pl.tensor.dim(logits, 0)
+     if LM_HEAD_TP_SIZE == 1:
+-        if selected_rows <= 32:
++        if small_decode_tile and selected_rows <= 16:
++            lm_head_project(
++                hidden_states, lm_head_weight, logit_row_indices, logits,
++                16, LM_HEAD_LOCAL_K_TILE, LM_HEAD_LOCAL_SLOT_BYTES[16],
++            )
++        elif selected_rows <= 32:
+             lm_head_project(
+                 hidden_states, lm_head_weight, logit_row_indices, logits,
+                 32, LM_HEAD_LOCAL_K_TILE, LM_HEAD_LOCAL_SLOT_BYTES[32],
+diff --git a/models/deepseek_v4_1_flash_pd6/markov.py b/models/deepseek_v4_1_flash_pd6/markov.py
+--- a/models/deepseek_v4_1_flash_pd6/markov.py
++++ b/models/deepseek_v4_1_flash_pd6/markov.py
+@@ -44,9 +44,12 @@
+ COMPACT_LANES_TILE = 64
+ COMPACT_ITEMS_TILE = 8
+
+-# Split-N TopK saturates all 64 AIVs at small DECODE_BATCH (strict net win for B <= 16).
++# Unsorted shard candidates go straight into the Markov CDF. Changing
++# the partition permutes token intervals even with identical logits and seed.
++# Keep EP8 TP1 K5 on the same four vocabulary partitions across small graphs.
+ if DECODE_BATCH <= 16:
+-    SPLIT_N_SHARDS = min(8, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
++    shard_limit = 4 if (EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 1, 5) else 8
++    SPLIT_N_SHARDS = min(shard_limit, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
+     while 64 % SPLIT_N_SHARDS != 0:
+         SPLIT_N_SHARDS -= 1
+ else:
+diff --git a/models/deepseek_v4_1_flash_pd6/mega_moe.py b/models/deepseek_v4_1_flash_pd6/mega_moe.py
+--- a/models/deepseek_v4_1_flash_pd6/mega_moe.py
++++ b/models/deepseek_v4_1_flash_pd6/mega_moe.py
+@@ -41,8 +41,8 @@
+     test_experts = args.ep * args.experts_per_rank
+     if args.experts_per_rank <= 0 or not config.FLASH.num_experts_per_tok <= test_experts <= 384:
+         parser.error("--experts-per-rank must give between TopK and 384 total routed experts")
+-    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) != (8, 48, 64):
+-        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 64 physical tokens")
++    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) != (8, 48, 96):
++        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 96 physical tokens")
+     device_ids = list(range(args.ep)) if args.device is None else [int(value) for value in args.device.split(",")]
+     if len(device_ids) != args.ep or len(set(device_ids)) != args.ep:
+         parser.error("--device must name one distinct device per EP rank")
+diff --git a/models/deepseek_v4_1_flash_pd6/sample.py b/models/deepseek_v4_1_flash_pd6/sample.py
+--- a/models/deepseek_v4_1_flash_pd6/sample.py
++++ b/models/deepseek_v4_1_flash_pd6/sample.py
+@@ -769,6 +769,7 @@
+     index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
+     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
+     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
++    submitted_rows: pl.Scalar[pl.INDEX],
+ ):
+     """Produce raw target decisions; decode_accept owns prefix and cache commit."""
+     read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+@@ -786,8 +787,18 @@
+     local = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+     identity = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+     outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+-    with pl.spmd(COMPACT_ROWS, name_hint="sample_topk"):
+-        topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
++    # Only the local K5 prefix owns logits. The fixed-width remap and sampler
++    # still require initialized compact buffers for the masked suffix.
++    if submitted_rows > 0:
++        with pl.spmd(submitted_rows, name_hint="sample_topk"):
++            topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
++    if submitted_rows < COMPACT_ROWS:
++        with pl.spmd(COMPACT_ROWS - submitted_rows, name_hint="clear_inactive_topk"):
++            tail_row = submitted_rows + pl.tile.get_block_idx()
++            no_value = pl.tile.full([1, COMPACT_TOPK], pl.FP32, 0.0)
++            no_id = pl.tile.full([1, COMPACT_TOPK], pl.INT32, 0)
++            topk_values = pl.store(no_value, [tail_row, 0], topk_values)
++            target_ids = pl.store(no_id, [tail_row, 0], target_ids)
+     with pl.spmd(COMPACT_WORKERS, name_hint="sample_remap"):
+         aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
+                                                         target_ids, aligned, local, identity, outside)
+@@ -1020,7 +1031,7 @@
+     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+ ):
+     return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
+-                                   positions, token_pool, index_pool, prob_pool, sampled_ids)
++                                   positions, token_pool, index_pool, prob_pool, sampled_ids, COMPACT_ROWS)
+
+
+ def build_rejection_specs():
+diff --git a/models/deepseek_v4_1_flash_pd6/split_score.cpp b/models/deepseek_v4_1_flash_pd6/split_score.cpp
+--- a/models/deepseek_v4_1_flash_pd6/split_score.cpp
++++ b/models/deepseek_v4_1_flash_pd6/split_score.cpp
+@@ -954,7 +954,12 @@
+     };
+     __aicore__ Page page(uint32_t row, __gm__ uint32_t* target, uint32_t width, uint32_t col) const {
+         if (col < complete[row]) {
+-            return {history[static_cast<uint64_t>(row) * history_width + col], true};
++            // Match direct MLA, whose vector and scalar paths decode the physical
++            // page modulo history_width. Each lease spans at most one context.
++            const uint32_t dst = target[static_cast<uint64_t>(row) * width + col];
++            const uint32_t residue = (history_width & (history_width - 1u)) == 0u
++                ? (dst & (history_width - 1u)) : (dst % history_width);
++            return {history[static_cast<uint64_t>(row) * history_width + residue], true};
+         }
+         return {target[static_cast<uint64_t>(row) * width + col], false};
+     }

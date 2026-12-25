@@ -1,0 +1,229 @@
+diff --git a/ordered_test.py b/ordered_test.py
+new file mode 100644
+--- /dev/null
++++ b/ordered_test.py
+@@ -0,0 +1,56 @@
++"""Run inside the sandbox with the immutable HTTP request bodies."""
++from types import SimpleNamespace as NS
++from pathlib import Path
++from ordered_input import hook,groups,arrange,request_key,submit_base
++from mix_policy import payload,warm_groups
++from concurrent.futures import ThreadPoolExecutor
++import json,queue,tempfile,collections
++plan=json.loads(Path('plan.json').read_bytes())
++class Waiting(collections.deque):
++    def add_request(self,r):self.append(r)
++def obj(item):
++    r,k,i,n,limit=item
++    p=json.loads(payload(item))
++    assert p['max_tokens']==limit and len(p['prompt'])==n
++    return NS(request_id=f'cmpl-{k}-{r}-{i}-0-1a7d987c',sampling_params=NS(**p),num_prompt_tokens=len(p['prompt']))
++with tempfile.TemporaryDirectory() as tmp:
++    home=Path(tmp)
++    for rank in range(8):
++        s=NS(waiting=Waiting(),skipped_waiting=[],running=[])
++        class DP:
++            scheduler=s
++            batch_queue=None
++            step_counter=0
++            engines_running=False
++            input_queue=queue.Queue()
++            def is_running(self):return True
++            def has_work(self):return self.engines_running or bool(s.waiting)
++            def _process_input_queue(self):
++                if not self.input_queue.empty():self._handle_client_request(*self.input_queue.get())
++            def _handle_client_request(self,x):s.waiting.add_request(x)
++        e=DP()
++        hook(DP,s,rank,home,plan)
++        rows=lambda k:[obj(q) for q in plan if q[:2]==[rank,k]]
++        base=rows('base')
++        cohorts=[rows('warm'),rows('prime')]+[[obj(g[rank])] for g in warm_groups()]+[base[:10]]
++        for i,g in enumerate(cohorts,1):
++            for r in reversed(g):e.input_queue.put((r,))
++            e._process_input_queue()
++            assert list(s.waiting)==g
++            s.waiting.clear()
++            if i<5:
++                e._process_input_queue()
++                assert (home/f'group-{i}-{rank}.idle').exists()
++        e.step_counter=7
++        s.waiting.extend(reversed(base[10:]))
++        e._process_input_queue()
++        assert list(s.waiting)==base[10:][::-1]
++        for bad in [base[:9],base[:9]+[base[0]],base[:10]]:
++            if bad==base[:10]:bad[0].sampling_params.seed+=1
++            try:arrange(Waiting(bad),groups(plan,rank,10)[-1])
++            except ValueError:pass
++            else:raise AssertionError('malformed admission accepted')
++seen=[]
++with ThreadPoolExecutor(80) as pool:submit_base(pool,plan,lambda x:seen.append(tuple(x)),lambda:None)
++assert sorted(seen)==sorted(tuple(x) for x in plan if x[1]=='base') and len(seen)==112
++print('ORDER_OK 8 ranks, 40 groups, 112 real payloads, 24 negative, FCFS refill')
+diff --git a/trace_test.py b/trace_test.py
+new file mode 100644
+--- /dev/null
++++ b/trace_test.py
+@@ -0,0 +1,30 @@
++from wzc_online.first_trace import Snapshot,track,torch
++from types import SimpleNamespace as Obj
++v={k:torch.zeros(shape,dtype=torch.int32) for k,shape in dict(slot_ids=(8,),generations=(8,),sampling_seeds=(8,),state_meta=(8,16),state_tokens=(8,6),draft_ids=(8,5),target_sampled_ids=(48,8)).items()}
++v['sample_logits_buf']=torch.randn(64,257)
++r=Obj(bound=False,key=('different-slot',5,7),seed=7189,temperature=1.,prompt=[1,2,3])
++rank=Obj()
++s=Snapshot(v,pin=False)
++v['slot_ids'][0]=5
++v['state_meta'][5,1:3]=torch.tensor([7,3])
++v['generations'][0]=7
++v['sampling_seeds'][0]=7189
++for age in range(7):
++    plan=track(rank,[r]);r.bound=True
++    if age==6:
++        assert not plan
++        break
++    n=age+1
++    v['state_tokens'][5,0]=n
++    s.copy(v,plan)
++    v['state_tokens'][5,0]=-7
++    rows=s.inspect([n],[list(range(1,n+1))])
++    assert rows[0]['age']==age and rows[0]['n']==n
++v['state_tokens'][5,0]=6
++for name,idx in [('slot_ids',0),('generations',0),('sampling_seeds',0),('state_meta',(5,1)),('state_tokens',(5,0))]:
++    s.copy(v,plan or ((0,r.key,7189,5,3),))
++    s.data[name][idx]=-1
++    try:s.inspect([6],[[1,2,3,4,5,6]])
++    except RuntimeError:pass
++    else:raise AssertionError(name)
++print('TRACE_OK distinct row and slot, 6 replays, independent capture and 5 invalid cases')
+diff --git a/v4_test.py b/v4_test.py
+new file mode 100644
+--- /dev/null
++++ b/v4_test.py
+@@ -0,0 +1,128 @@
++from cases import *
++import local_ready as lr
++from cpu_fixture import Native,Output
++sys.modules['wzc_online.worker']=worker
++import worker_local as wl
++from wzc_online import early_issue
++Routing.setUpClass()
++class Done(Completion):
++    def query(self):return self.recorded
++def check(kind,policy):
++    with session(8) as q:
++        setup(q)
++        w=q.w
++        w.__class__=wl.GraphLocal
++        w._local_vote=NS(set_phases=lambda p,d,s:setattr(w._local_vote,'prefill',p))
++        w._split=wl.Split()
++        w._local_ready={}
++        w._local_out=None
++        groups=[NS(layer_names=[]) for i in range(4)]
++        for k,m in w.vllm_config.compilation_config.static_forward_context.items():
++            i=1 if k.endswith("state_cache") else (3 if "mtp" in k else 2) if k.endswith("swa_cache") else 0
++            groups[i].layer_names.append(k)
++            if i==1:m.kv_cache=m.kv_cache[:1].expand(64,32,1,1024)
++        w.model_runner.kv_cache_config.kv_cache_groups=groups
++        native=Native.execute_model
++        def run(obj,b):
++            if not b.total_num_scheduled_tokens:return native(obj,b)
++            ids=list(b.num_scheduled_tokens)
++            return Output(ids,{r:i for i,r in enumerate(ids)},[[] for r in ids])
++        def new(i,limit):
++            r=q.new(i,256,limit,policy)
++            r.block_ids=([1+2*i,2+2*i],[32+i],[3,1,4,2],[3,1,4,2])
++            r.num_computed_tokens=0
++            return r
++        packet=dict(pool_type='private',layout_version=1,physical_block_size=128,window_size=128,
++            allocation_handle=0,blocks_per_allocation=2,num_allocations=2,private_num_blocks=5,
++            draft_write_start=0,confirmed_length=255,bounded_replay_length=0)
++        out=[]
++        def take(p):
++            x=q.take(p)
++            out.append([x.req_ids,x.sampled_token_ids])
++        def mix(names,j,prefix=(),arrivals=(),spent=()):
++            b=cached(names+list(arrivals),j,finished=spent,new=prefix)
++            for i in arrivals:
++                b.scheduled_cached_reqs.num_computed_tokens[b.scheduled_cached_reqs.req_ids.index(i)]=255
++                b.num_scheduled_tokens[i]=1
++                b.total_num_scheduled_tokens-=5
++                b.scheduled_spec_decode_tokens.pop(i)
++            for r in prefix:
++                b.total_num_scheduled_tokens+=255-b.num_scheduled_tokens[r.req_id]
++                b.num_scheduled_tokens[r.req_id]=255
++            if 'r7' in b.num_scheduled_tokens and kind!='exit':
++                b.private_circle_metadata={'r7':packet}
++            return b
++        with patch.object(Native,'execute_model',run),patch.object(wl,'rank_local_stage',q.f.stage):
++            n=8 if kind=='exit' else 7
++            ids=['r'+str(i) for i in range(n)]
++            keep=ids[:7]
++            take(q.fire(mix([],0,[new(i,1 if i==7 else 60) for i in range(n)])))
++            take(q.fire(mix([],0,arrivals=ids)))
++            w._drain()
++            enter,go,waiting=Event(),Event(),Event()
++            def held():
++                enter.set()
++                assert go.wait(20)
++            w.online.slots[w.online.next_slot].done.synchronize=held
++            with patch.object(lr.torch.npu,'Event',Completion if kind=='pending' else Done):
++                prev=q.fire(mix(keep,0,[] if kind=='exit' else [new(7,44)]))
++            assert enter.wait(5)
++            old=w._drain
++            def watched():
++                if w._flight is not None:waiting.set()
++                return old()
++            w._drain=watched
++            if kind!='exit':assert 'r7' in w._local_ready
++            if kind in ('joint','join') and early_issue.ENABLED: assert w._prefix_stage is not None
++            follow=mix(keep,1,arrivals=[] if kind=='exit' else ['r7'],spent=['r7'] if kind=='exit' else [])
++            if kind=='stale':w._split.waiting['r7'].block_ids[0][0]=23
++            if kind=='abort':
++                follow=mix(keep,1,spent=['r7'])
++            if kind=='completed':
++                go.set()
++                w._flight.result(timeout=10)
++            if kind=='reorder':follow=mix(keep[::-1],1,arrivals=['r7'])
++            if kind=='joint':
++                follow=mix(keep,1,arrivals=['r7'])
++                follow.num_scheduled_tokens={'r7':1,**follow.num_scheduled_tokens}
++            count=len(q.frames)
++            with ThreadPoolExecutor(1) as pool:
++                future=pool.submit(q.fire,follow)
++                try:
++                    if kind=='abort':
++                        go.set()
++                    elif not waiting.wait(4):
++                        if future.done():future.result()
++                        raise AssertionError('no drain')
++                    before=len(q.frames)-count
++                finally:go.set()
++                now=future.result(timeout=10)
++            take(prev);take(now)
++            w._drain()
++            assert not w._local_ready
++            audit=[x for k,x in q.events if 'early_issue' in x][-1]
++            print(kind,policy,before,{k:v for k,v in audit.items() if k.startswith(('row','early','import','block','staged'))})
++            on=early_issue.ENABLED
++            if kind in ('joint','join') and early_issue.ENABLED: assert audit['staged_us']>0
++            assert not getattr(w,'_prefix_stage',None)
++            if on and kind in ('joint','join','completed','reorder'):
++                assert audit['staged_mask'] and audit['staged_us']>0
++            else:assert not audit['staged_mask'] and not audit['staged_us']
++            if kind!='abort':
++                assert before==int(on and kind in ('join','exit','joint'))
++                assert audit['early_enqueued_before_readback']==bool(before)
++            else:
++                assert not w.online.request.routes.private_writer
++                assert not audit['staged_us']
++                before=0
++            assert audit['early_issue']==(('join' if kind=='joint' else kind) if before else None)
++            if kind=='completed':
++                assert not audit['early_enqueued_before_readback']
++            else:assert audit['early_import']==(kind in ('join','reorder','joint'))
++            if on and kind in ('joint','join','reorder','completed'):
++                assert audit['claimed_prelaunch'] and audit['import_queued_ns']>0
++            assert bool(audit.get('row_preview_hit'))==(on and kind in ('reorder','joint','join'))
++            res=dict(outputs=out,**validate(q))
++            print('EQUAL',kind,policy,hashlib.sha256(json.dumps(res,sort_keys=True).encode()).hexdigest())
++for case in ('joint','join','exit','pending','stale','reorder','abort','completed'):
++    for policy in ('fixed','natural'):check(case,policy)

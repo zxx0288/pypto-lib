@@ -1,0 +1,482 @@
+diff --git a/fixed_kv.py b/fixed_kv.py
+new file mode 100644
+--- /dev/null
++++ b/fixed_kv.py
+@@ -0,0 +1,243 @@
++"""Private, single-host N-1 KV snapshots for GraphLocal validation only.
++
++Persist live native rows, never physical addresses, padding, draft state or Python
++objects. Replay uses the current allocator, followed by the usual Worker import.
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import time
++from types import SimpleNamespace
++
++FORMAT = "v41-native-live-v1"
++PLANES = (("compressed_cache_pool", 320), ("index_cache_pool", 64),
++          ("index_cache_scale_pool", 4))
++KEYS = {f"base-{rank}-{i}" for rank in range(8) for i in range(14)}
++
++
++def check(ok, reason):
++    if not ok:
++        raise ValueError(reason)
++
++
++def digest(raw):
++    return hashlib.sha256(raw).hexdigest()
++
++
++def encode(obj):
++    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
++
++
++def put(path, data):
++    # Link publishes a complete file without replacing an earlier trial.
++    tmp = path.with_suffix(path.suffix + ".part")
++    with tmp.open("xb") as stream:
++        stream.write(data)
++        stream.flush()
++        os.fsync(stream.fileno())
++    try:
++        os.link(tmp, path)
++    finally:
++        tmp.unlink()
++    path.chmod(0o400)
++
++
++def name(rid):
++    match = re.fullmatch(r"cmpl-((?:prime|warm|base)-\d+-\d+)-0(?:-[a-f0-9]{8})?", rid)
++    check(match, "unrecognized request")
++    key = match[1]
++    if key.startswith("base-"):
++        check(key in KEYS, "unknown measured request")
++        return key
++    return None
++
++
++def contract(root, key):
++    raw = (root / (key + ".req")).read_bytes()
++    req = json.loads(raw)
++    _, rank, i = key.split("-")
++    check(req["seed"] == 7148 + int(i) * 8 + int(rank)
++          and req["temperature"] == req["top_p"] == 1 and req["ignore_eos"] is False
++          and req["cache_salt"] == FORMAT + "-" + key, "wrong sampling or prefix policy")
++    return dict(request=digest(raw), key=key, rank=int(rank), n=len(req["prompt"]) - 1,
++                anchor=req["prompt"][-1], seed=req["seed"]), req["prompt"]
++
++
++def parts(sources, layers, n):
++    """Yield writable byte views on the leased pages, in logical order."""
++    import torch
++    check(n >= 128 and len(layers) > 20, "invalid native prefix")
++    rings = [x.layer_id for x in layers if x.mode == "c2a_full"]
++    compressed = [x.layer_id for x in layers if x.kv_source == x.layer_id]
++    check(rings == [2, 8, 14] and compressed == [2, 8, 14, 20], "changed layer plan")
++
++    def rows(family, layer, width, first, last, size):
++        buf, blocks = sources[family, layer]
++        check(buf.size(1) == size, "page size")
++        used = set()
++        while first < last:
++            block, off = divmod(first, size)
++            page = blocks[block]
++            check(type(page) is int and 0 < page < len(buf) and page not in used,
++                  "invalid or aliased native block")
++            used.add(page)
++            count = min(last - first, size - off)
++            view = buf[page, off:off + count].detach().view(torch.uint8)
++            check(view.numel() == width * count, "row width")
++            yield view
++            first += count
++
++    for layer in range(len(layers)):
++        yield from rows("window", layer, 544, n - 128, n, 128)
++    for layer in rings:
++        buf, blocks = sources["state_cache_pool", layer]
++        check(0 < blocks[0] < len(buf) and buf.dtype == torch.float32, "state page")
++        ring = buf[blocks[0]].detach().view(-1, 1024)
++        check(len(ring) >= 8, "short ring")
++        for pos in range(n - 8, n):
++            yield ring[pos % len(ring)].view(torch.uint8)
++    for layer in compressed:
++        size = 128 if layer == 20 else 64
++        for family, width in PLANES:
++            yield from rows(family, layer, width, 0, n * size // 128, size)
++
++
++def byte_count(depth, n):
++    return depth * 128 * 544 + 3 * 8 * 4096 + (3 * (n // 2) + n) * 388
++
++
++def read_live(views):
++    import torch
++    # One device-to-host transfer per request, always outside pure Decode waves.
++    return torch.cat([x.contiguous().view(-1) for x in views]).cpu().numpy().tobytes()
++
++
++def write_live(views, raw):
++    import torch
++    check(sum(x.numel() for x in views) == len(raw), "snapshot size")
++    packed = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(views[0].device)
++    offset = 0
++    for view in views:
++        end = offset + view.numel()
++        # Never reshape the destination. A partial page can be strided.
++        view.copy_(packed[offset:end].view(view.shape))
++        offset = end
++    check(read_live(views) == raw, "restored KV differs from captured bytes")
++
++
++def validate(root, config, index):
++    check(index["format"] == FORMAT and index["source"] == config["source"]
++          and index["payload"] == config["payload"], "source mismatch")
++    check(set(index["entries"]) == KEYS, "incomplete manifest")
++    for key, entry in index["entries"].items():
++        identity, _ = contract(root, key)
++        check(entry["identity"] == identity and entry["depth"] == index["depth"]
++              and entry["length"] == byte_count(index["depth"], identity["n"])
++              and re.fullmatch("[0-9a-f]{64}", entry["sha256"]), "invalid entry " + key)
++
++
++def load_checked(root, entry):
++    path = root / (entry["identity"]["key"] + ".bin")
++    check(not path.is_symlink() and path.stat().st_size == entry["length"], "invalid blob")
++    data = path.read_bytes()
++    check(digest(data) == entry["sha256"], "KV hash mismatch")
++    return data
++
++
++def setup(root):
++    config = json.loads((root / "overlay/evidence/fixed.json").read_bytes())
++    check(config["mode"] in ("capture", "replay"), "mode")
++    check(re.fullmatch("run-[0-9]+", config["source"]), "source path")
++    return config
++
++
++class Session:
++    def __init__(self, root, rank):
++        self.root, self.rank = root, rank
++        self.config = setup(root)
++        self.replay = self.config["mode"] == "replay"
++        self.pending = {}
++        self.done = set()
++        self.chunks = {}
++        if self.replay:
++            base = root.parent / self.config["source"] / "snapshot"
++            raw = (base / "index.json").read_bytes()
++            check(digest(raw) == self.config["index"], "unbound snapshot")
++            index = json.loads(raw)
++            validate(root, self.config, index)
++            for key, entry in index["entries"].items():
++                if rank == entry["identity"]["rank"]:
++                    self.pending[key] = (entry, load_checked(base, entry))
++            check(len(self.pending) == 14, "rank coverage")
++
++    def classify(self, local):
++        if local is None:
++            return False
++        measured = {name(rid) is not None for rid in local.num_scheduled_tokens}
++        check(len(measured) == 1, "mixed warmup and measurement")
++        return self.replay and measured.pop()
++
++    def complete(self, worker, batch, local):
++        from local_ready import layout
++        from wzc_online.kv import producers
++        for rid, width in local.num_scheduled_tokens.items():
++            key = name(rid)
++            if key is None:
++                continue
++            row = worker._split.waiting[rid]
++            start = row.num_computed_tokens
++            stop = start + width
++            check(key not in self.done and self.chunks.get(key, 0) == start and width > 0,
++                  "duplicate, missing chunk or prefix hit")
++            self.chunks[key] = stop
++            if stop < len(row.prompt_token_ids) - 1:
++                continue
++            t0 = time.monotonic_ns()
++            identity, prompt = contract(self.root, key)
++            packet = batch.private_circle_metadata[rid]
++            check(stop == identity["n"] and list(row.prompt_token_ids) == prompt
++                  and identity["rank"] == self.rank and row.sampling_params.seed == identity["seed"]
++                  and layout(rid, stop, row.block_ids, packet) is not None, "request or lease mismatch")
++            req = SimpleNamespace(prompt=prompt, blocks=row.block_ids, private=packet)
++            layers = worker.online.request.layers
++            views = list(parts(producers(worker, req), layers, stop))
++            length = byte_count(len(layers), stop)
++            check(sum(x.numel() for x in views) == length, "live geometry")
++            if self.replay:
++                entry, data = self.pending.pop(key)
++                check(entry["depth"] == len(layers), "changed layer count")
++                write_live(views, data)
++            else:
++                data = read_live(views)
++                entry = dict(identity=identity, depth=len(layers), length=length, sha256=digest(data))
++                put(self.root / "snapshot" / (key + ".bin"), data)
++            receipt = dict(entry=entry, elapsed_ns=time.monotonic_ns() - t0,
++                           wave=worker._wave_id + 1, mode=self.config["mode"])
++            put(self.root / "fixed-proof" / (key + ".json"), encode(receipt))
++            self.done.add(key)
++
++
++def finish(root):
++    config = setup(root)
++    receipts = {p.stem: json.loads(p.read_bytes()) for p in (root / "fixed-proof").glob("*.json")}
++    check(set(receipts) == KEYS and all(x["mode"] == config["mode"] for x in receipts.values()),
++          "incomplete capture or restoration")
++    entries = {k: v["entry"] for k, v in receipts.items()}
++    source = root.parent / config["source"]
++    index = dict(format=FORMAT, source=source.name, payload=digest((source / "frozen.sha256").read_bytes()),
++                 depth=entries["base-0-0"]["depth"], entries=entries)
++    if config["mode"] == "capture":
++        check(source == root, "wrong capture root")
++        config["payload"] = index["payload"]
++        for entry in entries.values():
++            load_checked(root / "snapshot", entry)
++    validate(root, config, index)
++    raw = encode(index)
++    if config["mode"] == "capture":
++        put(root / "snapshot/index.json", raw)
++    else:
++        check(digest(raw) == config["index"], "replay proof mismatch")
++    put(root / "fixed-proof.json", encode(dict(index=digest(raw), receipts=receipts)))
++    print("FIXED_KV", config["mode"], digest(raw), len(entries), flush=True)
+diff --git a/install.py b/install.py
+new file mode 100644
+--- /dev/null
++++ b/install.py
+@@ -0,0 +1,110 @@
++"""Install the fixture only into a fresh, pinned GraphLocal validation copy."""
++import argparse
++from pathlib import Path
++import shutil
++
++from fixed_kv import check, digest, encode
++
++EXPECTED = {
++    "worker_local.py": "79be98075430250e4f648942b942f5be38cab1906778bf29fad0cbcb47a5cd7f",
++    "prepare.py": "13bb998eb26d01172104b6422fcafa3aadb8670386bd140346782170fcc19769",
++    "supervise.py": "09229ee37a00d1768f7e8a75a403b52056f4de6bcbaace5733c6b4aec72546b9",
++    "smoke.py": "2fd383d5fd8f5f8e6aa43f96ed483930f90b4f704b650a9e91607494a692cb91",
++}
++
++RESTORE = '''            if not hasattr(self, "_fixed"):
++                from fixed_kv import Session
++                from pathlib import Path
++                from os import environ
++                self._fixed = Session(Path(environ["job"]), self.online.rank)
++            restore = self._fixed.classify(local)
++            vote.set_phases(local is not None and not restore, bool(d and d.num_scheduled_tokens), restore)
++        if vote.serial:
++            with rank_local_stage(self.group,"fixed prefix restore",status=self._status):
++                if vote.prefill:
++                    raise RuntimeError("Warmup and fixed prefixes overlap")
++                self._drain()
++                if local is not None:
++                    self.online.request.routes.check_writes(local)
++                    from local_ready import record
++                    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
++                    self._fixed.complete(self, batch, local)
++                    self._local_out=merge_output(EMPTY_MODEL_RUNNER_OUTPUT,[],{})
++                    record(self._local_ready,batch,local,self._split.waiting,self.online.stream)
++            audit("fixed_restore",wave=self._wave_id+1,rank=self.online.rank,
++                  rows=len(local.num_scheduled_tokens) if local else 0,entered_ns=start,
++                  elapsed_ns=time.time_ns()-start)
++        elif vote.prefill:'''
++
++
++def replace(text, old, new):
++    check(text.count(old) == 1, "unrecognized GraphLocal source")
++    return text.replace(old, new)
++
++
++def install(root, config):
++    check(not any((root / fn).exists() for fn in (
++        "frozen.sha256", "allocated", "scheduler-run", "fixed_kv.py", "snapshot", "fixed-proof"
++    )), "directory in use")
++    front = digest((root / "worker_local.py").read_bytes()) == (
++        "55e2742b55785d64c9166bcfbd72ec211207ffafa485a48e36486c91241dfab7")
++    check(all((front and p == "worker_local.py") or digest((root / p).read_bytes()) == h
++              for p, h in EXPECTED.items()), "adapter drift")
++    check(config["mode"] in ("capture", "replay"), "unsupported stage")
++    check((config["mode"] == "capture") == (root.name == config["source"]), "wrong source")
++    worker = (root / "worker_local.py").read_text()
++    worker = replace(worker, "                    from local_ready import record\n",
++                     "                    self._fixed.complete(self, batch, local)\n"
++                     "                    from local_ready import record\n")
++    restore = RESTORE
++    if front:
++        hook = worker.split("                    from local_ready import record\n")[1].split(
++            '            audit("local_prefix"')[0].rstrip()
++        restore = replace(restore,
++                          "                    record(self._local_ready,batch,local,self._split.waiting,self.online.stream)",
++                          hook)
++    worker = replace(worker, "            vote.set_phases(local is not None,bool(d and d.num_scheduled_tokens),False)\n"
++                     "        if vote.prefill:", restore)
++    prep = replace((root / "prepare.py").read_text(), "        plan.append(",
++                   "        if kind == 'base':\n"
++                   "            from fixed_kv import FORMAT\n"
++                   "            q['cache_salt'] = f'{FORMAT}-base-{rank}-{i}'\n"
++                   "        plan.append(")
++    supervisor = replace((root / "supervise.py").read_text(), "    p=child();start=time.monotonic()",
++                         "    from fixed_kv import finish as seal_kv, setup\n"
++                         "    Path('fixed-proof').mkdir(mode=0o700)\n"
++                         "    if setup(Path.cwd())['mode']=='capture':\n"
++                         "        Path('snapshot').mkdir(mode=0o700)\n"
++                         "    p=child();start=time.monotonic()")
++    supervisor = replace(supervisor, "        Path('success').touch()",
++                         "        seal_kv(Path.cwd())\n        Path('success').touch()")
++    # The upstream CPU fixture uses r0/r1/r2, stubbed pools and no HTTP.
++    # Exercise both dispatch branches without accepting fake IDs in production.
++    smoke = replace((root / "smoke.py").read_text(), "def host():", "def host(replay):")
++    smoke = replace(smoke, "        w._local_vote=NS(set_phases=lambda p,d,s:setattr(w._local_vote,'prefill',p))",
++                    """        w._local_vote=NS()
++        def vote(p,d,s):
++            w._local_vote.prefill, w._local_vote.serial = p, s
++        w._local_vote.set_phases = vote
++        visits = []
++        w._fixed = NS(classify=lambda local: replay and local is not None,
++                      complete=lambda worker,batch,local: visits.extend(local.num_scheduled_tokens))
++        sys.modules["vllm.v1.outputs"] = NS(EMPTY_MODEL_RUNNER_OUTPUT=Output([],{},[]))""")
++    smoke = replace(smoke, "            names=list(b.num_scheduled_tokens)",
++                    "            assert not replay\n            names=list(b.num_scheduled_tokens)")
++    smoke = replace(smoke, "\nhost()",
++                    "\n    assert visits == ['r0','r1','r2']\nhost(False)\nhost(True)")
++    for fn, data in zip(EXPECTED, (worker, prep, supervisor, smoke), strict=True):
++        compile(data, fn, "exec")
++        (root / fn).write_text(data, encoding="utf-8", newline="\n")
++    (root / "overlay/evidence/fixed.json").write_bytes(encode(config))
++    shutil.copyfile(Path(__file__).with_name("fixed_kv.py"), root / "fixed_kv.py")
++
++
++if __name__ == "__main__":
++    import json
++    parser = argparse.ArgumentParser()
++    parser.add_argument("root", type=Path)
++    parser.add_argument("config", type=Path)
++    args = parser.parse_args()
++    install(args.root, json.loads(args.config.read_bytes()))
+diff --git a/selfcheck.py b/selfcheck.py
+new file mode 100644
+--- /dev/null
++++ b/selfcheck.py
+@@ -0,0 +1,114 @@
++"""CPU-only checks with remapped, strided native pages and corrupt snapshots."""
++import json
++from pathlib import Path
++import tempfile
++from types import SimpleNamespace as Obj
++import unittest
++
++import torch
++
++import fixed_kv as f
++
++
++def pools(fill):
++    def pool(pages, rows, width):
++        return torch.full((pages, rows, width + 16), fill, dtype=torch.uint8)[:, :, :width]
++    data = {}
++    for i in range(40):
++        data["window", i] = pool(3, 128, 544), [1, 2, 1, 2]
++    for i in (2, 8, 14):
++        data["state_cache_pool", i] = pool(2, 16, 4096).view(torch.float32), [1]
++    for i in (2, 8, 14, 20):
++        for kind, width in f.PLANES:
++            data[kind, i] = pool(5, 128 if i == 20 else 64, width), [4, 2, 3, 1]
++    return data
++
++
++LAYERS = [Obj(layer_id=i, mode="c2a_full" if i in (2, 8, 14) else "other",
++              kv_source=i if i in (2, 8, 14, 20) else None) for i in range(40)]
++
++
++class LiveTest(unittest.TestCase):
++    def test_boundaries(self):
++        src = pools(0)
++        for tensor, _ in src.values():
++            tensor.view(torch.uint8).random_(0, 256)
++        for n in (128, 129, 255, 256, 257, 383, 384, 511):
++            dst = pools(71)
++            for _, blocks in dst.values():
++                blocks.reverse()
++            raw = f.read_live(list(f.parts(src, LAYERS, n)))
++            self.assertEqual(len(raw), f.byte_count(40, n))
++            views = list(f.parts(dst, LAYERS, n))
++            f.write_live(views, raw)
++            self.assertEqual(f.read_live(views), raw)
++            self.assertTrue((dst["window", 0][0][0] == 71).all())
++            self.assertTrue((dst["compressed_cache_pool", 2][0][0] == 71).all())
++            with self.assertRaises(ValueError):
++                f.write_live(views, raw[:-1])
++            # The state pool only owns the last eight rows.
++            ring = dst["state_cache_pool", 2][0][1].view(torch.uint8)
++            self.assertTrue((ring[n % 16] == 71).all())
++
++    def test_alias(self):
++        src = pools(1)
++        for bad in (0, 4, 8):
++            src["index_cache_pool", 2][1][1] = bad
++            with self.assertRaises(ValueError):
++                list(f.parts(src, LAYERS, 300))
++
++    def test_permissions_and_integrity(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d)
++            data = b"live rows"
++            entry = dict(identity={"key": "base-0-0"}, length=len(data), sha256=f.digest(data))
++            path = root / "base-0-0.bin"
++            f.put(path, data)
++            with self.assertRaises(FileExistsError):
++                f.put(path, b"x")
++            self.assertEqual(f.load_checked(root, entry), data)
++            with self.assertRaises(ValueError):
++                f.load_checked(root, dict(entry, sha256="b" * 64))
++
++    def test_112_identities(self):
++        with tempfile.TemporaryDirectory() as d:
++            root = Path(d)
++            entries = {}
++            for key in f.KEYS:
++                _, r, i = key.split("-")
++                req = dict(cache_salt=f.FORMAT + "-" + key, seed=7148 + 8 * int(i) + int(r),
++                           prompt=[31] * 129, temperature=1, top_p=1, ignore_eos=False)
++                (root / (key + ".req")).write_bytes(f.encode(req))
++                identity, _ = f.contract(root, key)
++                entries[key] = dict(identity=identity, length=f.byte_count(40, 128),
++                                    depth=40, sha256="a" * 64)
++            cfg = dict(source="run-101", payload="b" * 64)
++            idx = dict(format=f.FORMAT, entries=entries, depth=40, **cfg)
++            f.validate(root, cfg, idx)
++            for change in ({"source": "run-102"}, {"payload": "c" * 64}, {"entries": {}}, {"depth": 38}):
++                with self.assertRaises(ValueError):
++                    f.validate(root, cfg, {**idx, **change})
++            path = root / "base-0-0.req"
++            req = json.loads(path.read_bytes())
++            for change in ({"cache_salt": "bad"}, {"prompt": [33] * 129},
++                           {"seed": 3}, {"ignore_eos": True}, {"top_p": .5}):
++                path.write_bytes(f.encode({**req, **change}))
++                with self.assertRaises(ValueError):
++                    f.validate(root, cfg, idx)
++
++    def test_group_policy(self):
++        session = object.__new__(f.Session)
++        session.replay = True
++        base = "cmpl-base-0-0-0-abcd1234"
++        warm = "cmpl-warm-2-0-0"
++        self.assertTrue(session.classify(Obj(num_scheduled_tokens={base: 64})))
++        self.assertFalse(session.classify(Obj(num_scheduled_tokens={warm: 1})))
++        self.assertFalse(session.classify(None))
++        for wrong in ({warm: 1, base: 64}, {"cmpl-base-8-2-0": 1}, {"unexpected": 1}):
++            with self.assertRaises(ValueError):
++                session.classify(Obj(num_scheduled_tokens=wrong))
++
++
++if __name__ == "__main__":
++    torch.set_num_threads(1)
++    unittest.main(verbosity=2)

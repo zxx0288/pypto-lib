@@ -1,0 +1,878 @@
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -13,6 +13,8 @@
+ from .kv import producers
+ from .transfer_four import DirectInputs, FAMILIES, PrivateReset, transfer
+ from .worker_routes import NativeRoutes, original_inputs
++from .row_preview import ENABLED as _PREVIEW_ROWS, apply_rows, bind_routes
++_PREFIX_STAGE = os.environ.get("PD_PREFIX_STAGE") == "1"
+ from .protocol import DEFAULT_SLOTS, GAPS, VOCAB, WIDTH, validate_slots
+
+ # Signed one-shot marker in the existing K5 ABI. The drafter only assigns
+@@ -68,6 +70,31 @@
+         dtype = torch.uint8 if spec.dtype == torch.float8_e8m0fnu else spec.dtype
+         values[spec.name] = torch.zeros(spec.shape[1:], dtype=dtype, device=device).view(spec.dtype)
+     return values, resources, plan, layers
++
++
++def collect_import_flags(parts):
++    # A partially prepared join can mix a pinned receipt with ordinary
++    # device checks. Keep one D2H for the remaining masks in admission order.
++    from .transfer_four import collect_flags
++    if not any(m is not None and m.device.type == "cpu" for m in parts):
++        return collect_flags(parts)
++    result = list(parts)
++    missing = [i for i,m in enumerate(parts) if m is not None and m.device.type != "cpu"]
++    if missing:
++        for i,mask in zip(missing, collect_flags([parts[i] for i in missing]), strict=True):
++            result[i] = mask
++    return result
++
++
++def stage_flags(pending, storage, slot):
++    mask, finish = pending.result
++    if (storage is None or mask is None or mask.dtype != torch.bool or mask.ndim != 1
++            or not mask.is_contiguous() or not 0 < mask.numel() <= storage.shape[1]):
++        return
++    target = storage[slot, :mask.numel()]
++    pending.mask_source = mask
++    target.copy_(mask, non_blocking=True)
++    pending.result = target, finish
+
+
+ class PendingImport:
+@@ -323,7 +350,10 @@
+                     or any(lo < end and start < hi for k, (lo, hi) in spans.items() if k != name)):
+                 raise RuntimeError("Private reset requires disjoint storage")
+         self._reset_stream = torch.npu.Stream()
+-        if (GAPS and self.capacity == 8 and device.type == "npu"
++        # Each arriving slot owns a disjoint destination, retained until after consumption.
++        self._receipt_masks = (torch.empty((self.capacity, 65536), dtype=torch.bool, device="cpu",
++                                            pin_memory=device.type != "cpu") if _PREFIX_STAGE else None)
++        if (not _PREVIEW_ROWS and GAPS and self.capacity == 8 and device.type == "npu"
+                 and all(k in self._staging and self._staging[k].shape == self.values[k].shape
+                         for k in _LONG_TABLES)):
+             self._long_bank = _LongRowBank(self.values, self._reset_stream)
+@@ -390,6 +420,11 @@
+                 allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
+                 direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
+                 hint=req.private.get(FIELD), decisions=pending.decisions)
++            # source(req), check_batch and reserve_private ran before this transfer.
++            pending.receipt_staged = bool(_PREFIX_STAGE and pending.proof is not None and
++                                          fence.owner is None and fence.vacancy == req.key)
++            if pending.receipt_staged:
++                stage_flags(pending, getattr(self, "_receipt_masks", None), req.slot)
+             pending.done.record(self._reset_stream)
+         pending.host_us = (time.perf_counter_ns() - begin) // 1000
+         pending.old_pending = not event.query()
+@@ -561,7 +596,7 @@
+             self._binding = None
+             self._upload_tables(binding, previous)
+             self._binding = binding
+-        changed = self.routes.bind(owners) or changed
++        changed = bind_routes(self, owners) or changed
+         self.values["accepted_counts"].zero_()
+         if changed and self._long_bank is not None:
+             # Cover all inputs. CPU accounting below overlaps completion. The
+@@ -702,7 +737,10 @@
+
+     def _upload_tables(self, binding, previous):
+         prepared, self._row_preview = self._row_preview, None
+-        if prepared is not None and previous is prepared[0] and binding == prepared[1]:
++        if _PREVIEW_ROWS:
++            self._row_preview = prepared
++            dirty, span = apply_rows(self, binding, previous)
++        elif prepared is not None and previous is prepared[0] and binding == prepared[1]:
+             # Called only after occupancy, generation and route drain validation.
+             dirty, span = prepared[2:]
+             if self._long_bank is not None:
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -6,6 +6,7 @@
+ _EMPTY_ADMIT = os.getenv("PD_EMPTY_ADMIT") == "1"
+ _EMPTY_POLL = os.getenv("PD_EMPTY_POLL") == "1"
+ _ASYNC_TAIL = os.getenv("PD_ASYNC_TAIL") == "1"
++_PREFIX_STAGE = os.getenv("PD_PREFIX_STAGE") == "1"
+ _WINDOW_TIMES = os.getenv("PD_WINDOW_TIMES") == "1"
+ from pathlib import Path
+ import time
+@@ -20,6 +21,8 @@
+ from vllm.v1.outputs import AsyncModelRunnerOutput
+ from vllm_ascend.worker.worker import NPUWorker
+
++from . import early_issue
++from .row_preview import ENABLED as _PREVIEW_ROWS, prepare_rows
+ from .protocol import GAPS, WIDTH, service_slots, Ledger, check_config, merge_output, verify_receipt
+
+ log = logging.getLogger("vllm.wzc_online")
+@@ -119,6 +122,8 @@
+     online = None
+     pending = None
+     _flight = None
++    _issued_ticket = None
++    _result_ledger = None
+     _pool = None
+     _result_group = None
+     _copy_stream = None
+@@ -200,6 +205,7 @@
+         if self._flight is not None:
+             self._flight.result()
+             self._flight = None
++            self._issued_ticket = self._result_ledger = None
+             self._settle_event = None
+             self._settle_pending = False
+
+@@ -258,7 +264,7 @@
+
+     def _prepare_group(self, arriving, prepared=None):
+         """One flag read per direct-import group, before any route publication."""
+-        from .transfer_four import collect_flags
++        from .buffers import collect_import_flags as collect_flags
+         state = self.online.request
+         if (len({q.slot for q in arriving}) != len(arriving)
+                 or len({q.rid for q in arriving}) != len(arriving)):
+@@ -293,7 +299,7 @@
+               masks=sum(m is not None for m in masks))
+         return stats
+
+-    def _bind_rows(self, rows, prepared=None):
++    def _bind_rows(self, rows, prepared=None, *, ordered=False):
+         # The stream orders all copies before replay. Publish to the local
+         # binding only. Any upload or peer error quarantines the entire route
+         # set before issue, so failed ownership is never reused.
+@@ -316,7 +322,10 @@
+         finally:
+             stream, self._copy_stream = self._copy_stream, None
+             if stream is not None:
+-                self.online.request.wait_upload(stream)
++                if ordered:
++                    early_issue.protect_upload(self, stream)
++                else:
++                    self.online.request.wait_upload(stream)
+
+     def _note_gate(self, n, blocker, defer):
+         bucket = f"{n}/{blocker or ('defer' if defer else 'peer')}"
+@@ -372,7 +381,7 @@
+                 if request.owners[req.slot] is not None:
+                     raise RuntimeError("Expected a vacant replacement slot")
+                 fences[req.slot] = next(iter(fences.values())).for_vacancy(req.key)
+-        if GAPS and self.ledger.capacity == 8 and _PRIVATE_RESET:
++        if _PREFIX_STAGE and GAPS and self.ledger.capacity == 8 and _PRIVATE_RESET:
+             # Queue independent copies as soon as each source is ready. CPU
+             # packing of the following rows and shadow can overlap that DMA.
+             inputs, shadow = {}, None
+@@ -414,20 +423,12 @@
+         return PendingJoin(fences, clone, poll, rows, arrivals, tuple(batch.num_scheduled_tokens.items()),
+                            inputs, shadow)
+
+-    def _plan(self, batch, staged=None, join=None, *, held=None, preview=None):
++    def _plan(self, batch, staged=None, join=None, *, ordered=False):
+         """Retire exactly the generations removed by the native scheduler."""
+         self.online.request.routes.check_writes(batch)
+-        if held is not None:
+-            poll, rows = self.ledger.plan(batch, hold_finished=True)
+-            if (tuple(q.replay_key for q in rows) != self._issued_keys
+-                    or {k[0] for k in held} != batch.finished_req_ids):
+-                raise RuntimeError("Changed survivor mapping")
+-            return poll, rows
+-        if preview is not None and not batch.finished_req_ids:
+-            return self.ledger.apply_rows(batch, *preview)
+         if join is None and not (batch.finished_req_ids or batch.preempted_req_ids):
+             return self.ledger.plan(batch, staged)
+-        if self._flight is not None:
++        if self._flight is not None and not ordered:
+             raise RuntimeError("Cannot retire a slot with an outstanding decode")
+         if join is not None:
+             fences, clone = join.fences, join.clone
+@@ -465,8 +466,7 @@
+         self.online.request.routes.require_drained()
+         retiring = batch.finished_req_ids | (batch.preempted_req_ids or set())
+         keys = [self.ledger.live[rid].key for rid in retiring if rid in self.ledger.live]
+-        result = (self.ledger.apply_rows(batch, *preview) if preview is not None
+-                  else self.ledger.plan(batch, staged))
++        result = self.ledger.plan(batch, staged)
+         for key in keys:
+             slot = key[1]
+             owners = self.online.request.owners
+@@ -474,23 +474,6 @@
+             if owners[slot] == key:
+                 owners[slot] = None
+         return result
+-
+-    def _finish_held(self, held):
+-        # Called only after the preceding result group committed. The *new*
+-        # replay is already in flight and references only disjoint survivors.
+-        state = self.online.request
+-        with self._lock:
+-            for key in held:
+-                rid, slot, generation = key
+-                req = self.ledger.live[rid]
+-                if (req.key != key or req.remaining or self.ledger.epochs[slot] != generation
+-                        or state.owners[slot] != key):
+-                    raise RuntimeError("Stale deferred release")
+-            state.routes.release_spent(held, tuple(k for k, _ in self._issued_keys))
+-            for rid, slot, _ in held:
+-                del self.ledger.live[rid]
+-                self.ledger.origins.pop(rid, None)
+-                state.owners[slot] = None
+
+     def _wave(self, batch):
+         try:
+@@ -552,8 +535,6 @@
+         started = time.perf_counter_ns()
+         entered_ns = time.time_ns() if _WINDOW_TIMES else 0
+         after_settle = self._settle_pending
+-        held = snapshot = preview = packed = projected = None
+-        packed_used = False
+         drain_ns = 0
+         from dspark_kernel import rank_local_stage
+         # Every DP participant (including an idle one) runs precisely one
+@@ -576,50 +557,15 @@
+                         blocker = self.ledger.pipeline_blocker(batch, terminal=True)
+                         if getattr(batch, "kv_cache_block_copies", None):
+                             blocker = "native_page_copy"
+-                    if (GAPS and batch is not None and self.ledger.capacity == 8
+-                            and self.online.capture and self._flight is not None
+-                            and not self._flight.done() and self._pool is not None):
+-                        if (blocker == "finished" or
+-                                (after_settle and blocker in (None, "remaining", "live_mismatch", "total_width"))):
+-                            retiring = self.ledger.release_candidates(batch, self._issued_keys)
+-                            if retiring is not None:
+-                                state = self.online.request
+-                                issued = tuple(k for k, _ in self._issued_keys)
+-                                spent = tuple(q.key for q in self.ledger.live.values() if q.remaining == 0)
+-                                if (all(state.owners[k[1]] == k for k in (*issued, *spent))
+-                                        and state.routes.can_defer_finished_release(issued, spent)):
+-                                    held, blocker = retiring, None
+-                        if held is None and (after_settle or blocker in ("remaining", "finished", "live_mismatch")):
+-                            snapshot = self.ledger.snapshot_rows(batch)
+-                            if (_ASYNC_TAIL and _SHADOW and after_settle
+-                                    and blocker in ("remaining", "live_mismatch", "total_width", None)):
+-                                projected = self.ledger.projected_exit(batch, self._issued_keys)
+-                    if after_settle and blocker is None and held is None:
++                    if after_settle and blocker is None:
+                         blocker = "pending_delivery"
+-                    if held is None and blocker is None and self._flight is not None:
++                    if blocker is None and self._flight is not None:
+                         keys = () if batch is None else tuple(
+                             self.ledger.live[rid].replay_key for rid in batch.num_scheduled_tokens)
+                         if keys != self._issued_keys:
+                             blocker = "binding_changed"
+-                if snapshot is not None and not self._flight.done():
+-                    try:
+-                        # Planning mutates only cloned rows. A short reservation
+-                        # may become legal after acceptance; retry it after drain.
+-                        try:
+-                            preview = (snapshot, *snapshot.plan(batch))
+-                        except (ValueError, RuntimeError):
+-                            preview = None
+-                        if projected is None and preview is not None and _SHADOW and not self._flight.done():
+-                            packed = self.online.request.routes.preview_rows(preview[2], self._settle_event)
+-                    except BaseException:
+-                        self._drain()
+-                        raise
+-                if projected is not None and not self._flight.done():
+-                    try:
+-                        packed = self.online.request.routes.preview_rows(projected, self._settle_event)
+-                    except BaseException:
+-                        self._drain()
+-                        raise
++                if early_issue.ENABLED and (blocker is not None or self._flight is None):
++                    early_issue.reuse_upload(self)
+                 late_drain = self._empty_admit_safe(batch, blocker)
+                 join = None
+                 join_ns = 0
+@@ -650,16 +596,24 @@
+                         self._drain()
+                         raise
+                     host_ns = time.perf_counter_ns() - begin
+-                if (GAPS and (join is not None or preview is not None or projected is not None) and self._flight is not None
+-                        and not self._flight.done() and self._settle_event is not None
+-                        and not self._settle_event.query()):
++                preview = None
++                if _PREVIEW_ROWS and blocker is not None and not late_drain and batch is not None and self.online.capture:
+                     try:
+-                        future_rows = projected if projected is not None else (join.rows if join is not None else preview[2])
+-                        self.online.request.preview_binding(future_rows)
++                        preview = prepare_rows(self, batch, join.rows if join is not None else None)
+                     except BaseException:
+                         self._drain()
+                         raise
+-                if blocker is not None and not late_drain:
++                early = None
++                if early_issue.ENABLED and blocker is not None and batch is not None and not late_drain:
++                    try:
++                        with self._lock:
++                            early = early_issue.allow_issue(self, batch, join, require_join=True)
++                    except BaseException:
++                        self._drain()
++                        raise
++                if early == "exit":
++                    blocker = None
++                if early is None and blocker is not None and not late_drain:
+                     t0 = time.perf_counter_ns()
+                     self._drain()
+                     drain_ns = time.perf_counter_ns() - t0
+@@ -670,6 +624,13 @@
+                     t0 = time.perf_counter_ns()
+                     for imported in imports:
+                         imported.wait()
++                        if early == "join" or any(hasattr(x, "mask_source") for x in imports):
++                            # Read the small validation mask on its producer stream. Never
++                            # synchronize the replay stream just to retrieve these flags.
++                            flags, finish = imported.result
++                            if flags is not None:
++                                with torch.npu.stream(self.online.request._reset_stream):
++                                    imported.result = flags.cpu(), finish
+                     import_wait_ns = time.perf_counter_ns() - t0
+                 reset_wait_ns = 0
+                 if resets:
+@@ -683,31 +644,10 @@
+                     if batch is not None:
+                         if blocker in ("finished", "binding_changed", "pending_delivery") and self.online.capture:
+                             blocker = self.ledger.pipeline_blocker(batch, terminal=True, drained=True)
+-                        # A completed prior step can leave empty placeholders
+-                        # or a shortened reservation. Revalidate on committed
+-                        # state, including width, slot, draft ring and epoch.
+-                        delivery_block = blocker in ("remaining", "live_mismatch", "total_width")
+-                        if GAPS and self.ledger.capacity == 8 and after_settle:
+-                            delivery_block |= blocker in ("scheduled_mismatch", "spec_mismatch", "width")
+-                        if (_ASYNC_TAIL and delivery_block
++                        if (_ASYNC_TAIL and blocker in ("remaining", "live_mismatch", "total_width")
+                                 and self._flight is None and self._pool is not None and self.online.capture):
+-                            # _drain has completed. Only the current result
+-                            # may be delivered later, never a speculative step.
+-                            settle = self.ledger.can_settle(batch, drained=GAPS and self.ledger.capacity == 8)
+-                        check_retired = (
+-                            GAPS and _ASYNC_TAIL and delivery_block and not settle
+-                            and self.ledger.capacity == 8 and self.online.capture
+-                            and self._flight is None and self._pool is not None
+-                            and held is None and join is None and bool(batch.finished_req_ids)
+-                            and not batch.preempted_req_ids and not batch.scheduled_new_reqs
+-                            and batch.finished_req_ids <= self.ledger.live.keys()
+-                            and all(self.ledger.live[rid].ready and self.ledger.live[rid].remaining > 0
+-                                    for rid in batch.finished_req_ids))
+-                        poll, rows = self._plan(batch, staged, join, held=held, preview=preview)
+-                        if check_retired and rows:
+-                            # The old KV leases are gone. Only defer delivery of
+-                            # the current survivors, never the retirement itself.
+-                            settle = self.ledger.settled_survivors(batch)
++                            settle = self.ledger.can_settle(batch)
++                        poll, rows = self._plan(batch, staged, join, ordered=early is not None)
+                         order = list(batch.num_scheduled_tokens)
+                     blocker = blocker or ("not_captured" if not self.online.capture
+                                           else self.ledger.defer_blocker(rows, terminal=True))
+@@ -725,11 +665,6 @@
+                 defer = self._pool is not None and (blocker is None or first > 0 or tail or settle)
+                 if not defer:
+                     self._drain()
+-                    if held:
+-                        # The previous result may commit after the eligibility
+-                        # check, shortening a survivor enough to force sync.
+-                        self._finish_held(held)
+-                        held = None
+                     late_drain = False
+                 if batch is not None:
+                     if late_drain:
+@@ -741,10 +676,8 @@
+                     drain_ns = time.perf_counter_ns() - t0
+                 self._check_flight()
+                 polled = time.perf_counter_ns()
+-                if packed is not None:
+-                    packed_used = self.online.request.routes.accept_rows(packed, rows)
+                 # No generation admission implies no pending import stream.
+-                bound = self._bind_rows(rows, join.inputs if join else None) if first else self.online.bind(rows, wait=True)
++                bound = self._bind_rows(rows, join.inputs if join else None, ordered=early == "join") if first else self.online.bind(rows, wait=True)
+                 bound_ns = time.perf_counter_ns()
+                 self._wave_id += 1
+                 wave = self._wave_id
+@@ -756,20 +689,21 @@
+             voted = time.perf_counter_ns()
+             overlap = defer and self._flight is not None and not self._flight.done()
+             with launch:
++                before_readback = bool(early and overlap and not self._issued_ticket.done.query())
+                 ticket = self.online.issue(bound)
+                 submitted = time.perf_counter_ns()
++                enqueued_live = bool(early and overlap and not self._flight.done())
++                enqueued_device = bool(enqueued_live and not self._issued_ticket.done.query())
+         confirmed = time.perf_counter_ns()
+-        if _WINDOW_TIMES and (first or blocker or after_settle or held or wave % 256 == 0 or
++        if _WINDOW_TIMES and (early or preview or first or blocker or after_settle or wave % 256 == 0 or
+                               (rows and not overlap and voted - started > 4_000_000)):
+             audit("wave_timing", wave=wave, rank=self.online.rank, rows=len(rows),
+                   first=first, reason=blocker, deferred=defer, tail=tail,
+                   settle=settle, after_settle=after_settle,
+-                  held_release=len(held or ()), survivor_replay=held is not None,
+-                  rows_preplanned=preview is not None,
+-                  exit_projected=projected is not None,
+-                  long_table_reused=bool(getattr(self.online.request, "_used_long_bank", False)),
+-                  exit_prepacked=packed_used, multi_vacant=bool(join and not batch.finished_req_ids
+-                                                               and len(join.arrivals) > 1),
++                  submit_ns=submitted, entered_perf_ns=started, live_at_launch=overlap,
++                  staged_rows=sum(int(getattr(x, "receipt_staged", False)) for x in imports),
++                  staged_mask=sum(int(hasattr(x, "mask_source")) for x in imports),
++                  staged_pending=sum(int(getattr(x, "receipt_staged", False) and x.old_pending) for x in imports),
+                   join_prepared=join is not None, join_live=join_live, join_us=join_ns//1000,
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
+                   early_import=bool(imports), import_count=len(imports), import_wait_us=import_wait_ns//1000,
+@@ -785,13 +719,12 @@
+                   poll_drain_us=drain_ns//1000 if late_drain else 0,
+                   plan_us=(planned-started)//1000, poll_us=(polled-planned)//1000,
+                   bind_us=(bound_ns-polled)//1000, vote_us=(voted-bound_ns)//1000,
+-                  join_input_count=len(join.inputs) if join else 0,
+-                  join_arrivals=len(join.arrivals) if join else first,
+-                  join_resets=len(resets),
+-                  exit_async=bool(settle and batch is not None and batch.finished_req_ids),
+                   issue_us=(confirmed-voted)//1000, post_vote=post,
+                   enqueue_us=(submitted-voted)//1000, confirm_us=(confirmed-submitted)//1000,
+-                  overlap=overlap)
++                  early_issue=early, early_before_result=early is not None and overlap,
++                  early_before_readback=before_readback, early_enqueued_live=enqueued_live,
++                  early_enqueued_before_readback=enqueued_device,
++                  overlap=overlap, **(preview.stats() if preview is not None else {}))
+         answers = {}
+         if first:
+             audit("first_step", wave=wave, rank=self.online.rank, first=first,
+@@ -802,14 +735,6 @@
+             except BaseException:
+                 ticket.collect()
+                 raise
+-            release_error = None
+-            if held:
+-                try:
+-                    self._finish_held(held)
+-                except BaseException as exc:
+-                    # All ranks must still reclaim this ticket and join the
+-                    # result vote. Propagate the failure through that FIFO item.
+-                    release_error = exc
+             # issue() has ordered first-token sampling, state and the readback
+             # on one stream. A same-generation successor can now be submitted.
+             with self._lock:
+@@ -817,8 +742,11 @@
+                     if not req.bound:
+                         self.ledger.mark_first_queued(req)
+             self._issued_keys = tuple(req.replay_key for req in rows)
++            if early_issue.ENABLED:
++                self._issued_ticket = ticket
++                self._result_ledger = self.ledger
+             self._flight = self._pool.submit(self._complete, ticket, tuple(rows), answers, order, out,
+-                                              wave, True, overlap, release_error)
++                                              wave, True, overlap)
+             self._settle_event = getattr(ticket, "done", None) if _PREPARE_JOIN else None
+             self._settle_pending = settle
+             if order is not None:
+@@ -836,21 +764,20 @@
+             self.online.request.routes.quarantine()
+             raise
+
+-    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap,
+-                          release_error=None):
++    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap):
+         from dspark_kernel import rank_local_stage
++        # A successor can retire inactive rows in its own ledger while this output is merged.
++        result_ledger = self._result_ledger if deferred and self._result_ledger is not None else self.ledger
+         merged = None
+         with rank_local_stage(self._result_group, "validate K5 output before delivery", status=self._result_status):
+             results = ticket.collect() if ticket is not None else []
+-            if release_error is not None:
+-                raise release_error
+             with self._lock:
+                 for req, (count, ids) in zip(rows, results, strict=True):
+-                    tokens = self.ledger.preview(req, count, ids)
++                    tokens = result_ledger.preview(req, count, ids)
+                     answers[req.rid] = tokens
+                 if order is not None:
+                     for rid in order:
+-                        if rid not in answers and self.ledger.live[rid].remaining:
++                        if rid not in answers and result_ledger.live[rid].remaining:
+                             raise RuntimeError("Missing request result")
+             for req, (count, _) in zip(rows, results, strict=True):
+                 audit("verified", key=tag(req.rid), slot=req.slot, generation=req.generation,
+@@ -862,7 +789,7 @@
+         # rows and peer completions have validated successfully.
+         with self._lock:
+             for req in rows:
+-                self.ledger.commit(req, answers[req.rid])
++                result_ledger.commit(req, answers[req.rid])
+         return merged
+
+     def _empty_poll_safe(self, batch):
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -133,7 +133,11 @@
+                 raise ValueError("Invalid native history row")
+             if n:
+                 pages = padded[row]
+-                if cache is None or type(pages) is not tuple:
++                preview = getattr(self, "row_history", None)
++                planned = preview.get(id(pages)) if preview else None
++                if planned is not None and planned[0] is pages and len(planned[1]) == n:
++                    mirror[row, :n] = planned[1]
++                elif cache is None or type(pages) is not tuple:
+                     mirror[row, :n] = pages[:n]
+                 else:
+                     # Keep the tuple alive. A different owner or length cannot
+@@ -272,6 +276,7 @@
+         self.context = context
+         self.lock = Lock()
+         self.reads = set()
++        self.ordered_read = None
+         self.private_writer = {}
+         self.shadow = None
+         self.back = None
+@@ -393,6 +398,9 @@
+         copies = getattr(batch, "kv_cache_block_copies", None)
+         if not zeros and not copies:
+             return
++        with self.lock:
++            if self.ordered_read is not None:
++                raise RuntimeError("Native writes during an ordered transition")
+         writes = set(zeros or ())
+         writes.update(item.dst_block_id for item in copies or ())
+         with self.lock:
+@@ -410,6 +418,32 @@
+         if self.private_writer:
+             raise RuntimeError("Private slot is being reset")
+         self.live[key] = self.pending.pop(key)
++
++    def order_successor(self, issued, ticket, stream, joining):
++        """Transfer the reader to a single stream-ordered lease, never to the free list."""
++        with self.lock:
++            self._check()
++            if (self.active != issued or self.pending or self.ordered_read is not None
++                    or any(k not in self.live for k in issued)
++                    or (not joining and (getattr(self, "private_writer", None)
++                                         or getattr(self, "shadow", None) is not None))):
++                return False
++            if not self.reads:
++                # Local DMA finished while planning. Peer validation can still be in flight.
++                return True
++            if len(self.reads) != 1:
++                return False
++            read, = self.reads
++            if (read is not ticket.read or read.generation != self.generation or read.owners != issued
++                    or read.tracker is not self):
++                return False
++            if joining and self.upload.stream is not None:
++                # This exact readback event was recorded on the graph stream after both D2H copies.
++                # All publication and subsequent graph writes are on that same stream.
++                stream.wait_event(ticket.done)
++            self.ordered_read = read
++            self.reads.remove(read)
++            return True
+
+     def require_drained(self):
+         with self.lock:
+@@ -789,6 +823,9 @@
+
+     def confirm(self, ticket):
+         with self.lock:
++            if ticket is self.ordered_read and ticket is not None:
++                self.ordered_read = None
++                return
+             if ticket not in self.reads:
+                 raise RuntimeError("Stale completion event")
+             self.reads.remove(ticket)
+@@ -803,6 +840,7 @@
+         synchronize()
+         with self.lock:
+             self.reads.clear()
++            self.ordered_read = None
+             self.private_writer.clear()
+             self.shadow = self.back = None
+             self.import_pages = frozenset()
+diff --git a/integration/overlay/wzc_online/row_preview.py b/integration/overlay/wzc_online/row_preview.py
+new file mode 100644
+--- /dev/null
++++ b/integration/overlay/wzc_online/row_preview.py
+@@ -0,0 +1,159 @@
++"""Private CPU row preparation. Only the ordinary post-drain bind can publish it."""
++import os
++from copy import copy
++from dataclasses import dataclass, replace
++from time import perf_counter_ns
++
++import numpy as np
++
++from .protocol import WIDTH, _Origin
++
++ENABLED = os.getenv("PD_ROW_PREVIEW") == "1"
++
++
++@dataclass
++class RowPreview:
++    previous: tuple
++    binding: tuple
++    tables: dict
++    dirty: set
++    span: slice
++    joining: bool
++    history: dict
++    elapsed_us: int = 0
++    live_at_end: bool = False
++    used: bool = False
++
++    def stats(self):
++        return dict(row_preview_us=self.elapsed_us, row_preview_hit=self.used,
++                    row_preview_join=self.joining, row_preview_live=self.live_at_end,
++                    row_preview_history=len(self.history))
++
++
++def _predict(ledger, batch, issued):
++    """Predict only slot, generation and sampling. A short row might survive."""
++    live = ledger.live
++    finished = batch.finished_req_ids
++    if not finished.issubset(live):
++        return None
++    active = {key for key, _ in issued}
++    keys = {}
++    used = set()
++    for rid, req in live.items():
++        if rid in finished:
++            continue
++        used.add(req.slot)
++        if not req.bound:
++            return None
++        # Never consider a predicted exit a free slot. The scheduler owns retirement.
++        if req.remaining <= 0 or (req.key in active and req.remaining <= WIDTH):
++            keys[rid] = None
++        else:
++            keys[rid] = req.replay_key
++    free = (i for i in range(len(ledger.epochs)) if i not in used)
++    for row in batch.scheduled_new_reqs:
++        slot = next(free, None)
++        if slot is None or row.req_id in live or row.req_id in keys:
++            return None
++        policy = _Origin.from_request(row.req_id, row.prompt_token_ids, row.sampling_params)
++        sample = (policy.temperature, policy.top_p, policy.seed) if policy.temperature else None
++        keys[row.req_id] = ((row.req_id, slot, ledger.epochs[slot] + 1), sample)
++    if not batch.num_scheduled_tokens.keys() <= keys.keys():
++        return None
++    return tuple(keys[rid] for rid in batch.num_scheduled_tokens if keys[rid] is not None)
++
++
++def _history(routes, binding):
++    """Pack surviving page IDs before drain. Never borrow the active upload mirror."""
++    planner = routes.planner
++    if planner is None or getattr(routes, "shadow", None) is not None:
++        return {}
++    packed = {}
++    for row, (owner, _) in enumerate(binding):
++        slot = planner._slots[owner[1]]
++        if slot.owner != owner or planner._rows[row] is slot:
++            continue
++        for pages, live in zip(slot.padded, slot.history, strict=True):
++            if live:
++                values = np.fromiter(pages, dtype=np.int32, count=len(live))
++                values.flags.writeable = False
++                packed[id(pages)] = (pages, values)
++    return packed
++
++
++def stage_rows(state, binding, joining):
++    """Reuse the original table builder with detached writes and immutable page templates."""
++    previous = state._binding
++    if not previous or not binding or binding == previous:
++        return None
++    # Pure appends already have a prepared KV bank. They do not move any survivor.
++    if joining and len(binding) > len(previous) and binding[:len(previous)] == previous:
++        return None
++    if len(binding) > len(state.owners) or state._upload_failed:
++        return None
++    shadow = copy(state)
++    shadow._tables = {k: t.clone() for k, t in state._tables.items() if k not in ("slot_ids", "generations")}
++    step = state._step_state
++    shadow._step_state = replace(step, slot_ids=step.slot_ids.clone(), generations=step.generations.clone())
++    for name in ("slot_ids", "generations"):
++        shadow._tables[name] = getattr(shadow._step_state, name)[state.rank]
++    # The FFN runtime caches NumPy views. copy(state) alone would mutate live tables.
++    shadow._row_mirrors = tuple((shadow._tables[k].numpy(), pages.numpy())
++                                for k, pages in state._page_tables)
++    shadow._draft_rows = shadow._tables["draft_table"].numpy()
++    shadow._window_rows = shadow._tables["target_window_table"].numpy()
++    dirty, span = shadow._update_rows(binding, previous)
++    return RowPreview(previous, binding, shadow._tables, dirty, span, joining, _history(state.routes, binding))
++
++
++def prepare_rows(worker, batch, joined):
++    flight = worker._flight
++    if (flight is None or flight.done() or batch.preempted_req_ids or batch.scheduled_encoder_inputs
++            or batch.scheduled_cached_reqs.resumed_req_ids or getattr(batch, "kv_cache_block_copies", None)
++            or getattr(batch, "new_block_ids_to_zero", None) or getattr(batch, "has_structured_output_requests", False)):
++        return None
++    event = getattr(worker, "_settle_event", None)
++    if event is not None and event.query():
++        return None
++    start = perf_counter_ns()
++    if joined is not None:
++        binding = tuple(row.replay_key for row in joined)
++    else:
++        with worker._lock:
++            binding = _predict(worker.ledger, batch, worker._issued_keys)
++    if flight.done():
++        return None
++    state = worker.online.request
++    preview = stage_rows(state, binding, bool(batch.scheduled_new_reqs))
++    if preview is not None:
++        preview.elapsed_us = (perf_counter_ns() - start) // 1000
++        preview.live_at_end = not flight.done()
++        state._row_preview = preview
++    return preview
++
++
++def apply_rows(state, binding, previous):
++    """Consume once after normal owner checks and require_drained, before the original upload."""
++    preview = getattr(state, "_row_preview", None)
++    if preview is None:
++        return state._update_rows(binding, previous)
++    if previous is not preview.previous or binding != preview.binding:
++        state._row_preview = None
++        return state._update_rows(binding, previous)
++    for name in preview.dirty:
++        state._tables[name].copy_(preview.tables[name])
++    preview.used = True
++    return preview.dirty, preview.span
++
++
++def bind_routes(state, owners):
++    preview = getattr(state, "_row_preview", None)
++    state._row_preview = None
++    if preview is None or not preview.used or not preview.history:
++        return state.routes.bind(owners)
++    upload = state.routes.upload
++    upload.row_history = preview.history
++    try:
++        return state.routes.bind(owners)
++    finally:
++        upload.row_history = None
+diff --git a/integration/overlay/wzc_online/early_issue.py b/integration/overlay/wzc_online/early_issue.py
+new file mode 100644
+--- /dev/null
++++ b/integration/overlay/wzc_online/early_issue.py
+@@ -0,0 +1,126 @@
++"""Admit at most one successor. Keep the previous read and delivery alive until confirmed."""
++import os
++from copy import copy
++
++import torch
++
++ENABLED = os.getenv("PD_EARLY_ISSUE") == "1"
++
++
++def _survivors(ledger, batch, issued, arriving):
++    """Validate the cached portion with the ordinary K5 and stop-policy checks."""
++    keys = tuple(k for k, _ in issued)
++    peers = {k[0] for k in keys}
++    if not keys or len(peers) != len(keys) or not peers <= ledger.live.keys():
++        return None
++    if any(not ledger.live[k[0]].ready or ledger.live[k[0]].replay_key != entry
++           for k, entry in zip(keys, issued, strict=True)):
++        return None
++    inactive = ledger.live.keys() - peers
++    if not batch.finished_req_ids <= inactive or any(
++        not ledger.live[rid].ready or ledger.live[rid].remaining != 0
++        or ledger.epochs[ledger.live[rid].slot] != ledger.live[rid].generation for rid in inactive
++    ):
++        return None
++    if not arriving and not inactive:
++        return None
++    if arriving & (ledger.live.keys() | ledger.origins.keys()):
++        return None
++    if len(peers) + len(arriving) > len(ledger.epochs) or len(arriving) != len(batch.scheduled_new_reqs):
++        return None
++    if set(batch.num_scheduled_tokens) != peers | arriving:
++        return None
++    if tuple(r for r in batch.num_scheduled_tokens if r in peers) != tuple(k[0] for k in keys):
++        return None
++    if batch.total_num_scheduled_tokens != sum(batch.num_scheduled_tokens.values()):
++        return None
++    if not batch.scheduled_spec_decode_tokens.keys() <= batch.num_scheduled_tokens.keys():
++        return None
++    if batch.preempted_req_ids or getattr(batch, "kv_cache_block_copies", None):
++        return None
++    check = copy(batch)
++    check.finished_req_ids = set()
++    check.scheduled_new_reqs = []
++    check.num_scheduled_tokens = {k: v for k, v in batch.num_scheduled_tokens.items() if k in peers}
++    check.total_num_scheduled_tokens = sum(check.num_scheduled_tokens.values())
++    check.scheduled_spec_decode_tokens = {
++        k: v for k, v in batch.scheduled_spec_decode_tokens.items() if k in peers
++    }
++    packet = getattr(batch, "private_circle_metadata", None)
++    if packet:
++        if not packet.keys() <= peers | arriving:
++            return None
++        check.private_circle_metadata = {k: v for k, v in packet.items() if k in peers}
++    view = copy(ledger)
++    view.live = {rid: ledger.live[rid] for rid in peers}
++    if view.pipeline_blocker(check, terminal=True) is not None:
++        return None
++    return keys
++
++
++def allow_issue(worker, batch, join=None, *, require_join=False):
++    """Called under the ledger lock. Neither infer a final acceptance count nor guess an EOS."""
++    if (batch is None or not worker.online.capture or worker._pool is None or worker._flight is None
++            or worker._flight.done() or not worker._issued_keys or worker.pending is not None):
++        return None
++    ticket = getattr(worker, "_issued_ticket", None)
++    if ticket is None or getattr(ticket, "done", None) is None:
++        return None
++    arrivals = {req.req_id for req in batch.scheduled_new_reqs}
++    if arrivals and require_join:
++        # Direct import has independently checked the sources and reserved disjoint private slots.
++        if (join is None or not join.arrivals or len(join.arrivals) != len(arrivals)
++                or any(req.key not in join.inputs or join.inputs[req.key].imported is None
++                       for req in join.arrivals)):
++            return None
++    ledger = worker.ledger
++    keys = _survivors(ledger, batch, worker._issued_keys, arrivals)
++    if keys is None:
++        return None
++    state = worker.online.request
++    if (state._binding != worker._issued_keys or state._upload_failed
++            or any(state.owners[req.slot] != req.key for req in ledger.live.values())):
++        return None
++    routes = state.routes
++    stream = worker.online.stream
++    if stream != torch.npu.current_stream() or routes.upload.stream not in (None, stream):
++        return None
++    if join is not None and tuple(q.replay_key for q in join.rows if q.bound) != worker._issued_keys:
++        return None
++    if not routes.order_successor(keys, ticket, stream, bool(arrivals)):
++        return None
++    # Keep the old dictionary and epochs for validation of every previous output, including
++    # empty placeholders. Ready survivors share their counters, which only commit under _lock.
++    nxt = copy(ledger)
++    nxt.live = ledger.live.copy()
++    nxt.epochs = list(ledger.epochs)
++    nxt.origins = ledger.origins.copy()
++    worker.ledger = nxt
++    return "join" if arrivals else "exit"
++
++
++def protect_upload(worker, stream):
++    """Record a fence for the pinned mirrors. The graph itself follows these writes in order."""
++    routes = worker.online.request.routes
++    upload = routes.upload
++    if upload.stream is None:
++        worker.online.request.wait_upload(stream)
++        return
++    upload.check_stream()
++    if stream != upload.stream or getattr(worker, "_upload_fence", None) is not None:
++        raise RuntimeError("Unexpected upload stream or busy host staging")
++    fence = torch.npu.Event()
++    fence.record(stream)
++    worker._upload_fence = fence
++    upload.pending = False
++    if getattr(routes, "back", None) is not None:
++        routes.back.pending = False
++
++
++def reuse_upload(worker):
++    """Only a change in layout can reuse a pinned mirror; stable steps need no host wait."""
++    fence = getattr(worker, "_upload_fence", None)
++    if fence is not None:
++        if not fence.query():
++            fence.synchronize()
++        worker._upload_fence = None

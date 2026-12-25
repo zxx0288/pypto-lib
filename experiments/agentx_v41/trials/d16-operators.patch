@@ -1,0 +1,24 @@
+--- a/kernels/mhc.cpp
++++ b/kernels/mhc.cpp
+@@ -3390,7 +3390,8 @@
+     const uint32_t tuning_rows = deep_gemm::ceil_div(rows * (deep_gemm::kNumAICores / kNumKSplits), aic_cores_per_split);
+     const bool use_m16 = busiest_rows(rows, 32, aic_cores_per_split) -
+                          busiest_rows(rows, 16, aic_cores_per_split) >= 16;
+-    if (tuning_rows <= 80) {
++    // D16: use one existing norm and M tile across 78 and 84 live rows.
++    if (tuning_rows <= 64) {
+         if (use_m16)
+             launch<kRowMajor, 1024, 1, 8, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
+         else
+--- a/kernels/qkv.cpp
++++ b/kernels/qkv.cpp
+@@ -1474,8 +1474,7 @@
+         qkv<QueryWidth, kNarrowTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+     } else if (rows <= kCompactTileRows) {
+         qkv<QueryWidth, kCompactTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+-    } else if (rows <= kSmallTileRows) {
+-        qkv<QueryWidth, kSmallTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
++    // D16: use the existing medium tile above 64. Keep shape_m unchanged.
+     } else if (rows <= kMediumTileRows) {
+         qkv<QueryWidth, kMediumTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+     } else if (rows <= kMaxTileRows) {

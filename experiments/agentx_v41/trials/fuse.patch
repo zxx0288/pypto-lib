@@ -1,0 +1,933 @@
+--- a/guard_native.py
++++ b/guard_native.py
+@@ -7,9 +7,9 @@
+ import subprocess
+ import sys
+
+ ROOT = Path(__file__).resolve().parent
+-PIN = "85840df2b6ac08a449090c7857a99ccf4243feda998f7f790449c9b237c75071"
++PIN = "32011a64d6c218166587d4298a3a73688024c8af31937ddbe72b45a8f1a666ab"
+ SOURCE = "e785372f2ad4e867e6173f1585f927f12caaacf018f9f4508a3353465e19b0b6"
+
+
+ def check_allocation(grant, visible, args):
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -153,8 +153,69 @@
+                 or self.snapshot != self.addresses(src)):
+             raise RuntimeError("KV import changed before publication")
+         self.used = True
+         return self.result
++
++
++class _LongRowBank:
++    """Private DMA scratch. A and its captured addresses are never staging targets."""
++    def __init__(self, values, stream):
++        self.stream = stream
++        self.owner = torch.npu.current_stream()
++        if stream == self.owner:
++            raise RuntimeError("Missing private table stream")
++        # Keep both buffers alive through routes.close()'s device drain.
++        with torch.npu.stream(stream):
++            self.host = {k: torch.empty_like(values[k], device="cpu", pin_memory=True)
++                         for k in _LONG_TABLES}
++            self.dev = {k: torch.empty_like(values[k]) for k in _LONG_TABLES}
++            self.ready = torch.npu.Event()
++            self.retired = torch.npu.Event()
++        self.last = None
++        self.busy = False
++        self.token = None
++
++    def acquire(self):
++        # A cancelled preview can still be in flight. Never overwrite its
++        # pinned rows. The independent direct path remains usable.
++        self.token = None
++        if self.busy and not self.last.query():
++            return False
++        self.busy = False
++        return True
++
++    def stage(self, preview, tables):
++        if self.busy or any(self.host[k] is not tables[k] for k in _LONG_TABLES):
++            raise RuntimeError("Missing private table reservation")
++        _, _, dirty, span = preview
++        if not all(k in dirty for k in _LONG_TABLES) or span.stop <= span.start:
++            return False
++        if torch.npu.current_stream() != self.owner:
++            raise RuntimeError("Changed K5 staging owner")
++        with torch.npu.stream(self.stream):
++            for k in _LONG_TABLES:
++                self.dev[k][span].copy_(self.host[k][span], non_blocking=True)
++            self.ready.record(self.stream)
++        self.last = self.ready
++        self.busy = True
++        self.token = preview
++        return True
++
++    def publish(self, preview, values):
++        # Only after drain, owner/slot validation and an exact preview match.
++        if preview is None or self.token is not preview:
++            return False
++        if not self.busy or torch.npu.current_stream() != self.owner:
++            raise RuntimeError("Invalid K5 staging dependency")
++        self.owner.wait_event(self.ready)
++        span = preview[3]
++        for k in _LONG_TABLES:
++            values[k][span].copy_(self.dev[k][span], non_blocking=True)
++        self.token = None
++        # Do not allow reuse until the *reader* of scratch has also finished.
++        self.retired.record(self.owner)
++        self.last = self.retired
++        return True
+
+
+ class BatchState:
+     def __init__(self, checkpoint, kernel, rank, device, weights, context, capacity=DEFAULT_SLOTS):
+@@ -261,8 +322,13 @@
+             if (not self.values[name].is_contiguous() or not start
+                     or any(lo < end and start < hi for k, (lo, hi) in spans.items() if k != name)):
+                 raise RuntimeError("Private reset requires disjoint storage")
+         self._reset_stream = torch.npu.Stream()
++        if (GAPS and self.capacity == 8 and device.type == "npu"
++                and all(k in self._staging and self._staging[k].shape == self.values[k].shape
++                        for k in _LONG_TABLES)):
++            self._long_bank = _LongRowBank(self.values, self._reset_stream)
++            self._row_scratch = self._row_preview = None
+         self._private_spans = tuple(spans[k] for k in names)
+
+     def check_import_batch(self, arrivals):
+         return PendingImport.check_batch(arrivals)
+@@ -486,8 +552,9 @@
+         binding = tuple(entries)
+         changed = binding != self._binding
+         if not changed:
+             self._row_preview = None
++        self._used_long_bank = False
+         if changed:
+             self.routes.require_drained()
+         if changed:
+             previous = self._binding
+@@ -495,8 +562,12 @@
+             self._upload_tables(binding, previous)
+             self._binding = binding
+         changed = self.routes.bind(owners) or changed
+         self.values["accepted_counts"].zero_()
++        if changed and self._long_bank is not None:
++            # Cover all inputs. CPU accounting below overlaps completion. The
++            # caller consumes this event before the collective prepare vote.
++            self.routes.upload.record_upload()
+         self.size(len(rows))
+         if self._dirty_ends is not None:
+             # Reserve before issue, not on completion. Speculative writes past
+             # rejection and every in-flight launch count, including first step.
+@@ -506,28 +577,37 @@
+                 slot = entry[0][1]
+                 self._dirty_ends[slot] = min(self.context, self._dirty_ends[slot] + WIDTH)
+         return changed
+
++    _long_bank = None
++    _used_long_bank = False
+     _row_preview = None
+     _row_scratch = None
+
+     def preview_binding(self, rows):
+-        """Single producer. Materialize only CPU rows while the old replay owns its inputs."""
++        """Prepare private mirrors and optional private DMA while A is in use."""
+         self._row_preview = None
+         if not GAPS or self.capacity != 8 or self._binding is None or self._upload_failed:
+             return False
+         previous = self._binding
+         binding = tuple(req.replay_key for req in rows)
+         if binding == previous or len(binding) > self.capacity:
+             return False
++        if self._long_bank is not None and not self._long_bank.acquire():
++            return False
+         if self._row_scratch is None:
+-            # No live state, pinned sources, routes or asynchronous stream is written.
++            # The scratch planner cannot publish live state or claim a route.
+             # Use the production state validator with private slot/generation storage.
+             scratch = copy(self)
+             state = self._step_state
+             scratch._step_state = replace(state, slot_ids=state.slot_ids.clone(),
+                                           generations=state.generations.clone())
+-            scratch._tables = {k: t.clone() for k, t in self._tables.items()}
++            # Build long rows directly in the pinned private bank, without
++            # copying a second context-sized slab on every transition.
++            scratch._tables = {
++                k: self._long_bank.host[k] if self._long_bank is not None and k in _LONG_TABLES else t.clone()
++                for k, t in self._tables.items()
++            }
+             scratch._tables["slot_ids"] = scratch._step_state.slot_ids[self.rank]
+             scratch._tables["generations"] = scratch._step_state.generations[self.rank]
+             scratch._row_mirrors = tuple((scratch._tables[k].numpy(), pages.numpy())
+                                          for k, pages in self._page_tables)
+@@ -551,8 +631,10 @@
+                     for name in _LONG_TABLES:
+                         current, local = self._mirror_views[name]
+                         local[row] = current[row]
+         self._row_preview = previous, binding, dirty, span
++        if self._long_bank is not None:
++            self._long_bank.stage(self._row_preview, scratch._tables)
+         return True
+
+     def _update_rows(self, binding, previous):
+         """Changing an owner, a slot and a sampling parameter affects different input tables."""
+@@ -622,8 +704,10 @@
+         prepared, self._row_preview = self._row_preview, None
+         if prepared is not None and previous is prepared[0] and binding == prepared[1]:
+             # Called only after occupancy, generation and route drain validation.
+             dirty, span = prepared[2:]
++            if self._long_bank is not None:
++                self._used_long_bank = self._long_bank.publish(prepared, self.values)
+             for name in dirty:
+                 current, local = self._mirror_views[name]
+                 if name in _LONG_TABLES:
+                     current[span] = local[span]
+@@ -631,8 +715,10 @@
+                     current[...] = local
+         else:
+             dirty, span = self._update_rows(binding, previous)
+         for name, table in self._tables.items():
++            if self._used_long_bank and name in _LONG_TABLES:
++                continue
+             if name not in dirty or name not in self.values:
+                 continue
+             dest = self.values[name]
+             pinned = self._staging.get(name)
+--- a/integration/overlay/wzc_online/protocol.py
++++ b/integration/overlay/wzc_online/protocol.py
+@@ -242,8 +242,38 @@
+                 self.defer_blocker(survivors, terminal=True) is not None):
+             return None
+         # Without scheduler confirmation, a spent placeholder stays owned.
+         return tuple(sorted(self.live[rid].key for rid in finished))
++
++    def projected_exit(self, batch, issued):
++        """Predict a budget exit only for private table staging, never for plan().
++
++        An outstanding step emits 1..WIDTH tokens. If a short row survives,
++        real binding and route checks discard the entire projected layout.
++        """
++        if (not issued or not self.live or batch.scheduled_new_reqs
++                or batch.preempted_req_ids or getattr(batch, "kv_cache_block_copies", None)
++                or not batch.finished_req_ids <= self.live.keys()
++                or not batch.finished_req_ids.isdisjoint(batch.num_scheduled_tokens)
++                or any(not q.ready or not q.allow_lookahead or q.remaining < 0
++                       or self.epochs[q.slot] != q.generation for q in self.live.values())):
++            return None
++        active = tuple(q for q in self.live.values() if q.remaining)
++        if len(issued) != len(active) or {q.key for q in active} != {k for k, _ in issued}:
++            return None
++        for replay_key in issued:
++            if self.live[replay_key[0][0]].replay_key != replay_key:
++                return None
++        if not any(q.remaining <= WIDTH for q in active):
++            return None
++        fork = Ledger(self.context, self.capacity)
++        fork.epochs = self.epochs.copy()
++        fork.live = {rid: replace(q, remaining=0 if q.remaining <= WIDTH else q.remaining)
++                     for rid, q in self.live.items()}
++        if (any(fork.live[rid].remaining for rid in batch.finished_req_ids) or
++                fork.pipeline_blocker(batch, terminal=True, drained=True, delivery_only=True) is not None):
++            return None
++        return tuple(fork.live[rid] for rid in batch.num_scheduled_tokens if fork.live[rid].remaining)
+
+     def snapshot_rows(self, batch):
+         """Like V41ModelRunner.prepare_decode, snapshot under the ledger lock.
+
+@@ -396,8 +426,23 @@
+                 if req.unsafe_draft(req.private):
+                     return "draft_ring_dirty"
+             slots.add(req.slot)
+         return None
++
++    def settled_survivors(self, batch):
++        """Only after normal synchronous retirement of scheduler-confirmed exits.
++
++        Natural EOS can leave budget on the retired row. Never relabel it
++        spent. Check only the remaining dispatch after ownership was released.
++        """
++        if (self.capacity != 8 or not batch.finished_req_ids
++                or not batch.finished_req_ids.isdisjoint(self.live)
++                or not batch.finished_req_ids.isdisjoint(batch.num_scheduled_tokens)):
++            return False
++        from copy import copy
++        survivors = copy(batch)
++        survivors.finished_req_ids = set()
++        return self.can_settle(survivors, drained=True)
+
+     def can_settle(self, batch, *, drained=False):
+         """Check a drained batch for deferred delivery, never for speculative replay."""
+         finished = batch.finished_req_ids
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -551,9 +551,9 @@
+     def _wave_with_routes(self, batch):
+         started = time.perf_counter_ns()
+         entered_ns = time.time_ns() if _WINDOW_TIMES else 0
+         after_settle = self._settle_pending
+-        held = snapshot = preview = packed = None
++        held = snapshot = preview = packed = projected = None
+         packed_used = False
+         drain_ns = 0
+         from dspark_kernel import rank_local_stage
+         # Every DP participant (including an idle one) runs precisely one
+@@ -590,8 +590,11 @@
+                                         and state.routes.can_defer_finished_release(issued, spent)):
+                                     held, blocker = retiring, None
+                         if held is None and (after_settle or blocker in ("remaining", "finished", "live_mismatch")):
+                             snapshot = self.ledger.snapshot_rows(batch)
++                            if (_ASYNC_TAIL and _SHADOW and after_settle
++                                    and blocker in ("remaining", "live_mismatch", "total_width", None)):
++                                projected = self.ledger.projected_exit(batch, self._issued_keys)
+                     if after_settle and blocker is None and held is None:
+                         blocker = "pending_delivery"
+                     if held is None and blocker is None and self._flight is not None:
+                         keys = () if batch is None else tuple(
+@@ -605,10 +608,16 @@
+                         try:
+                             preview = (snapshot, *snapshot.plan(batch))
+                         except (ValueError, RuntimeError):
+                             preview = None
+-                        if preview is not None and _SHADOW and not self._flight.done():
++                        if projected is None and preview is not None and _SHADOW and not self._flight.done():
+                             packed = self.online.request.routes.preview_rows(preview[2], self._settle_event)
++                    except BaseException:
++                        self._drain()
++                        raise
++                if projected is not None and not self._flight.done():
++                    try:
++                        packed = self.online.request.routes.preview_rows(projected, self._settle_event)
+                     except BaseException:
+                         self._drain()
+                         raise
+                 late_drain = self._empty_admit_safe(batch, blocker)
+@@ -640,13 +649,14 @@
+                     except BaseException:
+                         self._drain()
+                         raise
+                     host_ns = time.perf_counter_ns() - begin
+-                if (GAPS and (join is not None or preview is not None) and self._flight is not None
++                if (GAPS and (join is not None or preview is not None or projected is not None) and self._flight is not None
+                         and not self._flight.done() and self._settle_event is not None
+                         and not self._settle_event.query()):
+                     try:
+-                        self.online.request.preview_binding(join.rows if join is not None else preview[2])
++                        future_rows = projected if projected is not None else (join.rows if join is not None else preview[2])
++                        self.online.request.preview_binding(future_rows)
+                     except BaseException:
+                         self._drain()
+                         raise
+                 if blocker is not None and not late_drain:
+@@ -672,14 +682,33 @@
+                 with self._lock:
+                     if batch is not None:
+                         if blocker in ("finished", "binding_changed", "pending_delivery") and self.online.capture:
+                             blocker = self.ledger.pipeline_blocker(batch, terminal=True, drained=True)
+-                        if (_ASYNC_TAIL and blocker in ("remaining", "live_mismatch", "total_width")
++                        # A completed prior step can leave empty placeholders
++                        # or a shortened reservation. Revalidate on committed
++                        # state, including width, slot, draft ring and epoch.
++                        delivery_block = blocker in ("remaining", "live_mismatch", "total_width")
++                        if GAPS and self.ledger.capacity == 8 and after_settle:
++                            delivery_block |= blocker in ("scheduled_mismatch", "spec_mismatch", "width")
++                        if (_ASYNC_TAIL and delivery_block
+                                 and self._flight is None and self._pool is not None and self.online.capture):
+                             # _drain has completed. Only the current result
+                             # may be delivered later, never a speculative step.
+                             settle = self.ledger.can_settle(batch, drained=GAPS and self.ledger.capacity == 8)
++                        check_retired = (
++                            GAPS and _ASYNC_TAIL and delivery_block and not settle
++                            and self.ledger.capacity == 8 and self.online.capture
++                            and self._flight is None and self._pool is not None
++                            and held is None and join is None and bool(batch.finished_req_ids)
++                            and not batch.preempted_req_ids and not batch.scheduled_new_reqs
++                            and batch.finished_req_ids <= self.ledger.live.keys()
++                            and all(self.ledger.live[rid].ready and self.ledger.live[rid].remaining > 0
++                                    for rid in batch.finished_req_ids))
+                         poll, rows = self._plan(batch, staged, join, held=held, preview=preview)
++                        if check_retired and rows:
++                            # The old KV leases are gone. Only defer delivery of
++                            # the current survivors, never the retirement itself.
++                            settle = self.ledger.settled_survivors(batch)
+                         order = list(batch.num_scheduled_tokens)
+                     blocker = blocker or ("not_captured" if not self.online.capture
+                                           else self.ledger.defer_blocker(rows, terminal=True))
+                 planned = time.perf_counter_ns()
+@@ -736,8 +765,10 @@
+                   first=first, reason=blocker, deferred=defer, tail=tail,
+                   settle=settle, after_settle=after_settle,
+                   held_release=len(held or ()), survivor_replay=held is not None,
+                   rows_preplanned=preview is not None,
++                  exit_projected=projected is not None,
++                  long_table_reused=bool(getattr(self.online.request, "_used_long_bank", False)),
+                   exit_prepacked=packed_used, multi_vacant=bool(join and not batch.finished_req_ids
+                                                                and len(join.arrivals) > 1),
+                   join_prepared=join is not None, join_live=join_live, join_us=join_ns//1000,
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -152,13 +152,36 @@
+             self.pending = True
+             _copy_history_prefix(self.values[name][first:end], self.host[name][first:end],
+                                  previous, complete, first, end)
+
++    _fence = None
++    _armed = False
++
++    def record_upload(self):
++        """Last DMA on A, including joins, shadow publication and row resets."""
++        if self.stream is None:
++            return
++        self.check_stream()
++        if self._armed:
++            raise RuntimeError("Upload fence was not consumed")
++        if self._fence is None:
++            self._fence = torch.npu.Event()
++        self._fence.record(self.stream)
++        self._armed = True
++        self.pending = True
++
+     def wait(self, stream):
+         self.check_stream()
+         if self.stream is not None and stream != self.stream:
+             raise RuntimeError("Cannot confirm native upload on another stream")
+-        stream.synchronize()
++        if self._armed:
++            # Retire only this batch. Never waive the pre-vote delivery proof.
++            if not self._fence.query():
++                self._fence.synchronize()
++            self._armed = False
++        else:
++            # Cold start, failed preparation, imports without a table change.
++            stream.synchronize()
+         self.pending = False
+
+
+ def _planes(module):
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/decode_fwd.py
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/decode_fwd.py
+@@ -70,9 +70,9 @@
+     ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
+     build_random_engram_ids, zero_engram_window_sources,
+ )
+ from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
+-from mega_moe import FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
++from mega_moe import MEGAMOE_SOURCE, MEGAMOE_INCLUDES, FP4_PANEL_ROWS, forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout
+ from decode_moe import (
+     BALANCED_ROUTING, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
+     REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
+     route_decode_megamoe, route_decode_megamoe_eplb,
+@@ -135,8 +135,36 @@
+ STATE_CAPACITY = STATE_CAPACITY
+
+ # Standalone decode HC projection tiling.
+ FUSE_PD6_GATE = NATIVE_W13 and not BALANCED_ROUTING and TOPK == 6 and N_EXPERTS == 384 and MOE_TOKENS == 64
++PD6_FFN_SOURCE = MEGAMOE_SOURCE.with_name("pd6_ffn.cpp")
++PD6_FFN_SCRATCH = max(64 * 8 * (MIX_HC + 2), 64 * 8 * 384) + 2 * 64 * 6
++
++
++@pl.jit.extern(
++    core_type="mixed", aic_source=PD6_FFN_SOURCE, aiv_source=PD6_FFN_SOURCE,
++    dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
++)
++def _pd6_target_ffn(
++    attention: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
++    function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
++    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, counts: pl.Tensor,
++    w1: pl.Tensor, w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN], w3: pl.Tensor, w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
++    w2: pl.Tensor, w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
++    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN], shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
++    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
++    window: pl.InOut[pld.DistributedTensor],
++    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
++    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
++    output: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
++    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
++    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
++    rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
++    native_layer: pl.Scalar[pl.INT64],
++):
++    ...
++
++
+ HC_PRE_ROW_TILE = 64 if MOE_TOKENS <= 128 else 128
+
+ FIXTURE_BATCH = C.DECODE_BATCH
+ FIXTURE_SEQUENCE = C.DECODE_SEQ
+@@ -535,54 +563,76 @@
+             ffn_shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
+             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
+             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
+-            if FUSE_PD6_GATE and not use_eplb:
+-                moe_indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+-                moe_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
+-                bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
+-                if has_local_work:
+-                    mhc_gate(
+-                        attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
++            # One exchange per rank. Idle and non-native ranks keep the
++            # existing gate + exchange path, including full tail initialization.
++            if (FUSE_PD6_GATE and not use_eplb and local_moe_tokens > 0
++                    and attention_count == local_moe_tokens and local_moe_tokens <= 48
++                    and active_rows == pl.cast(local_moe_tokens, pl.INDEX)
++                    and pl.system.available_cluster_count() == 32):
++                scratch = pl.create_tensor([PD6_FFN_SCRATCH], dtype=pl.FP32)
++                gate_bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
++                live = attention_output[:active_rows, :]
++                with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="pd6_encoder_target_ffn"):
++                    _pd6_target_ffn(
++                        live, layer_residual, attn_pre, attn_post, attn_mix,
+                         ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+-                        moe_residual, moe_pre, moe_post, moe_mix,
+-                        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+-                        ffn_gate_weight, bias, eplb_l2p, eplb_rc, moe_indices, moe_weights,
+-                        local_moe_tokens, 0, 0, N_EXPERTS, MOE_TOKENS, rank, EP_SIZE, 0,
+-                    )
+-                else:
+-                    route_tokens(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+-                        moe_indices, moe_weights, n_experts=N_EXPERTS, topk=TOPK,
+-                        capacity=MOE_TOKENS, fused_prefill=False,
++                        ffn_gate_weight, gate_bias, eplb_l2p, eplb_rc,
++                        ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale,
++                        ffn_routed_w2, ffn_routed_w2_scale, ffn_shared_w1, ffn_shared_w1_scale,
++                        ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
++                        moe_workspace, moe_residual, moe_pre, moe_post, moe_mix, moe_output, scratch,
++                        MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, local_moe_tokens,
++                        0, 0, rank, EP_SIZE, 0, pl.cast(native_layer, pl.INT64),
+                     )
+             else:
+-                if has_local_work:
+-                    mega_mhc_moe(
+-                        attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
+-                        ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+-                        moe_residual, moe_pre, moe_post, moe_mix,
+-                        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                if FUSE_PD6_GATE and not use_eplb:
++                    moe_indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
++                    moe_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
++                    bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
++                    if has_local_work:
++                        mhc_gate(
++                            attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
++                            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
++                            moe_residual, moe_pre, moe_post, moe_mix,
++                            ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                            ffn_gate_weight, bias, eplb_l2p, eplb_rc, moe_indices, moe_weights,
++                            local_moe_tokens, 0, 0, N_EXPERTS, MOE_TOKENS, rank, EP_SIZE, 0,
++                        )
++                    else:
++                        route_tokens(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
++                            moe_indices, moe_weights, n_experts=N_EXPERTS, topk=TOPK,
++                            capacity=MOE_TOKENS, fused_prefill=False,
++                        )
++                else:
++                    if has_local_work:
++                        mega_mhc_moe(
++                            attention_output[:active_rows, :], layer_residual, attn_pre, attn_post, attn_mix,
++                            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
++                            moe_residual, moe_pre, moe_post, moe_mix,
++                            ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                        )
++                    if use_eplb:
++                        moe_indices, moe_weights = route_decode_megamoe_eplb(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
++                            eplb_l2p, eplb_rc, rank, layer,
++                            N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
++                        )
++                    else:
++                        moe_indices, moe_weights = route_decode_megamoe(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
++                            N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
++                        )
++                # Every rank participates, including idle ranks.
++                with pl.graph("decode_encoder_moe", calendar_hash=local_moe_tokens):
++                    megamoe(
++                        moe_indices, ffn_input, moe_weights, moe_output,
++                        ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
++                        ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
++                        moe_workspace, local_moe_tokens, prepared_input=True, native_w13_layer=native_layer,
+                     )
+-                if use_eplb:
+-                    moe_indices, moe_weights = route_decode_megamoe_eplb(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+-                        eplb_l2p, eplb_rc, rank, layer,
+-                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
+-                    )
+-                else:
+-                    moe_indices, moe_weights = route_decode_megamoe(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
+-                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+-                    )
+-            # Every rank participates, including idle ranks.
+-            with pl.graph("decode_encoder_moe", calendar_hash=local_moe_tokens):
+-                megamoe(
+-                    moe_indices, ffn_input, moe_weights, moe_output,
+-                    ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
+-                    ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
+-                    moe_workspace, local_moe_tokens, prepared_input=True, native_w13_layer=native_layer,
+-                )
+     return token_rope_cos, token_rope_sin
+
+
+ @pl.jit.inline(auto_scope=False)
+@@ -882,60 +932,85 @@
+             ffn_shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
+             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
+             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
+-            if FUSE_PD6_GATE and not use_eplb:
+-                moe_indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+-                moe_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
+-                bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
+-                if has_local_work:
+-                    next_pre = moe_pre
+-                    if layer == N_LAYERS - 1:
+-                        next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
+-                    mhc_gate(
+-                        attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
++            # One exchange per rank. Idle and non-native ranks keep the
++            # existing gate + exchange path, including full tail initialization.
++            if (FUSE_PD6_GATE and not use_eplb and local_moe_tokens > 0
++                    and attention_count == local_moe_tokens and local_moe_tokens <= 48
++                    and active_mhc_rows == pl.cast(local_moe_tokens, pl.INDEX)
++                    and pl.system.available_cluster_count() == 32):
++                next_pre = moe_pre
++                if layer == N_LAYERS - 1:
++                    next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
++                scratch = pl.create_tensor([PD6_FFN_SCRATCH], dtype=pl.FP32)
++                gate_bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
++                live = attention_output[:active_mhc_rows, :]
++                with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="pd6_decoder_target_ffn"):
++                    _pd6_target_ffn(
++                        live, attn_residual, attn_pre, attn_post, attn_mix,
+                         ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+-                        moe_residual, next_pre, moe_post, moe_mix,
+-                        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+-                        ffn_gate_weight, bias, eplb_l2p, eplb_rc, moe_indices, moe_weights,
+-                        local_moe_tokens, 0, 0, N_EXPERTS, MOE_TOKENS, rank, EP_SIZE, 0,
+-                    )
+-                else:
+-                    route_tokens(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+-                        moe_indices, moe_weights, n_experts=N_EXPERTS, topk=TOPK,
+-                        capacity=MOE_TOKENS, fused_prefill=False,
++                        ffn_gate_weight, gate_bias, eplb_l2p, eplb_rc,
++                        ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale,
++                        ffn_routed_w2, ffn_routed_w2_scale, ffn_shared_w1, ffn_shared_w1_scale,
++                        ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
++                        moe_workspace, moe_residual, next_pre, moe_post, moe_mix, moe_output, scratch,
++                        MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, local_moe_tokens,
++                        0, 0, rank, EP_SIZE, 0, pl.cast(native_layer, pl.INT64),
+                     )
+             else:
+-                if has_local_work:
+-                    next_pre = moe_pre
+-                    if layer == N_LAYERS - 1:
+-                        next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
+-                    mega_mhc_moe(
+-                        attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
+-                        ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
+-                        moe_residual, next_pre, moe_post, moe_mix,
+-                        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                if FUSE_PD6_GATE and not use_eplb:
++                    moe_indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
++                    moe_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
++                    bias = pl.reshape(ffn_correction_bias, [1, N_EXPERTS])
++                    if has_local_work:
++                        next_pre = moe_pre
++                        if layer == N_LAYERS - 1:
++                            next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
++                        mhc_gate(
++                            attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
++                            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
++                            moe_residual, next_pre, moe_post, moe_mix,
++                            ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                            ffn_gate_weight, bias, eplb_l2p, eplb_rc, moe_indices, moe_weights,
++                            local_moe_tokens, 0, 0, N_EXPERTS, MOE_TOKENS, rank, EP_SIZE, 0,
++                        )
++                    else:
++                        route_tokens(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
++                            moe_indices, moe_weights, n_experts=N_EXPERTS, topk=TOPK,
++                            capacity=MOE_TOKENS, fused_prefill=False,
++                        )
++                else:
++                    if has_local_work:
++                        next_pre = moe_pre
++                        if layer == N_LAYERS - 1:
++                            next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
++                        mega_mhc_moe(
++                            attention_output[:active_mhc_rows, :], attn_residual, attn_pre, attn_post, attn_mix,
++                            ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
++                            moe_residual, next_pre, moe_post, moe_mix,
++                            ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
++                        )
++                    if use_eplb:
++                        moe_indices, moe_weights = route_decode_megamoe_eplb(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
++                            eplb_l2p, eplb_rc, rank, layer,
++                            N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
++                        )
++                    else:
++                        moe_indices, moe_weights = route_decode_megamoe(
++                            ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
++                            N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
++                        )
++                # Every rank participates, including idle ranks.
++                with pl.graph("decode_decoder_moe", calendar_hash=local_moe_tokens):
++                    megamoe(
++                        moe_indices, ffn_input, moe_weights, moe_output,
++                        ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
++                        ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
++                        moe_workspace, local_moe_tokens, prepared_input=True, native_w13_layer=native_layer,
+                     )
+-                if use_eplb:
+-                    moe_indices, moe_weights = route_decode_megamoe_eplb(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens,
+-                        eplb_l2p, eplb_rc, rank, layer,
+-                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, WEIGHT_BANK_SIZE,
+-                    )
+-                else:
+-                    moe_indices, moe_weights = route_decode_megamoe(
+-                        ffn_input, ffn_gate_weight, ffn_correction_bias, local_moe_tokens, force_topk,
+-                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+-                    )
+-            # Every rank participates, including idle ranks.
+-            with pl.graph("decode_decoder_moe", calendar_hash=local_moe_tokens):
+-                megamoe(
+-                    moe_indices, ffn_input, moe_weights, moe_output,
+-                    ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
+-                    ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
+-                    moe_workspace, local_moe_tokens, prepared_input=True, native_w13_layer=native_layer,
+-                )
+     if has_local_work:
+         hc_post(
+             pl.slice(previous, [active_mhc_rows, D], [0, 0]),
+             pl.slice(moe_residual, [active_mhc_rows, HC_MULT, D], [0, 0, 0]),
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -1152,11 +1152,20 @@
+ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm__ const uint32_t* topk_weights,
+                     uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx, uint32_t active_cores,
+                     uint32_t num_ranks, uint32_t local_experts, uint32_t max_tokens,
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
++#if defined(MEGA_MHC_FFN)
++    // This SIMT function is compiled separately from the entry that
++    // checks the physical layout. Retain its constant workspace offsets.
++    const layout::Workspace<kNumTopk> kWorkspace(
++        layout::Config<kNumTopk>(kFfnPeers, kFfnPeers * kFfnLocal, kFfnRows));
++    const auto& kConfig = kWorkspace.config;
++    constexpr uint32_t kNumExpertsPerRank = kFfnLocal;
++#else
+     const layout::Workspace<kNumTopk> kWorkspace(layout::Config<kNumTopk>(num_ranks, num_ranks * local_experts, max_tokens));
+     const auto& kConfig = kWorkspace.config;
+     const uint32_t kNumExpertsPerRank = local_experts;
++#endif
+     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
+     const uint32_t cohort_cores = kFullTopology ? kNumAICores : active_cores;
+     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), cohort_cores);
+     const uint32_t thread_idx = threadIdx.x;
+@@ -3491,16 +3500,24 @@
+         if constexpr (kLowLatency and kFullTopology)
+             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
+     } else {
+ #ifdef __DAV_VEC__
+-        if (input_prepared && num_tokens < kConfig.num_max_tokens_per_rank) {
++#ifdef MEGA_MHC_FFN
++        // HC, final post and capture only read the live prefix. Keep padding
++        // inside the last 16-row tile deterministic. Never use this on idle,
++        // draft, split, padded attention or unequal-row paths.
++        const uint32_t tail_limit = (num_tokens + 15u) & ~15u;
++#else
++        const uint32_t tail_limit = kConfig.num_max_tokens_per_rank;
++#endif
++        if (input_prepared && num_tokens < tail_limit) {
+             const uint32_t first_tail = num_tokens + core_idx;
+-            if (first_tail < kConfig.num_max_tokens_per_rank) {
++            if (first_tail < tail_limit) {
+                 auto* ub_zero_row = reinterpret_cast<__ubuf__ bfloat16_t*>(0);
+                 cann_weights::vf_zero_bf16_row<ConfigT::hidden>(ub_zero_row);
+                 notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+                 wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+-                for (uint32_t tail_row = first_tail; tail_row < kConfig.num_max_tokens_per_rank;
++                for (uint32_t tail_row = first_tail; tail_row < tail_limit;
+                      tail_row += topology.cores()) {
+                     copy_ub_to_gm(output + static_cast<uint64_t>(tail_row) * ConfigT::hidden,
+                                   ub_zero_row, 1, ConfigT::hidden,
+                                   ConfigT::hidden * sizeof(bfloat16_t), kWriteThroughShare);
+@@ -3783,9 +3800,20 @@
+ // END PyPTO adapter: BF16 input publication
+
+ namespace v41_official_entry {
+
+-#if defined(MOE_HC_POST)
++#if defined(MEGA_MHC_FFN)
++// The HC prefix supplies normalized rows in the output slab and
++// writes the packed activations directly to the symmetric window.
++constexpr uint32_t kFirstWeightArg = 13;
++constexpr uint32_t kWorkspaceArg = kFirstWeightArg + 12;
++constexpr uint32_t kOutputArg = kFfnOutput;
++constexpr uint32_t kActiveTokensArg = kHcOffsets + 3;
++// Native W13 adds one one-based descriptor index after the gate scalars.
++constexpr uint32_t kNativeLayerArg = kActiveTokensArg + 6;
++constexpr uint32_t kPeerTableArg = kNativeLayerArg + 1;
++static_assert(kWorkspaceArg == 25 && kOutputArg == 30 && kNativeLayerArg == 41 && kPeerTableArg == 42);
++#elif defined(MOE_HC_POST)
+ // Decode HC-fused signature:
+ // 0: indices, 1: weights, 2..13: expert/shared weights (12), 14: residual,
+ // 15: post_mix, 16: residual_mix, 17: workspace, 18: next_hidden,
+ // 19: active_tokens, 20: prepared_rows, 21: source_row, 22: peer_table
+@@ -3806,16 +3834,18 @@
+ constexpr uint32_t kWorkspaceArg = 15;
+ constexpr uint32_t kOutputArg = 16;
+ constexpr uint32_t kActiveTokensArg = 17;
+ #endif
++#if !defined(MEGA_MHC_FFN)
+ constexpr uint32_t kPreparedRowsArg = kActiveTokensArg + 1;
+ constexpr uint32_t kSourceRowArg = kPreparedRowsArg + 1;
+ #if defined(MOE_HC_POST)
+ constexpr uint32_t kPeerTableArg = kSourceRowArg + 1;
+ #else
+ // Zero selects ordinary banks. A one-based layer selects the three immutable expert weight descriptors.
+ constexpr uint32_t kNativeLayerArg = kSourceRowArg + 1;
+ constexpr uint32_t kPeerTableArg = kNativeLayerArg + 1;
++#endif
+ #endif
+
+ template <typename T>
+ __aicore__ __attribute__((always_inline)) inline __gm__ T* data(__gm__ int64_t* args, uint32_t index)
+@@ -3838,8 +3868,11 @@
+         dimension(args, kWorkspaceArg, 0) < static_cast<int64_t>(workspace_bytes)) trap();
+ #if defined(MOE_HC_POST)
+     if (dimension(args, kResidualArg, 0) < 0 || dimension(args, kResidualArg, 2) != kV41Hidden ||
+         dimension(args, kNextHiddenArg, 0) != dimension(args, kResidualArg, 0)) trap();
++#elif defined(MEGA_MHC_FFN)
++    if (dimension(args, kOutputArg, 0) != static_cast<int64_t>(max_tokens) ||
++        dimension(args, kOutputArg, 1) != kV41Hidden) trap();
+ #else
+     if (dimension(args, 1, 0) != static_cast<int64_t>(max_tokens) || dimension(args, 1, 1) != kV41Hidden ||
+         dimension(args, kOutputArg, 0) != static_cast<int64_t>(max_tokens) ||
+         dimension(args, kOutputArg, 1) != kV41Hidden) trap();
+@@ -3873,13 +3906,19 @@
+     const Workspace<kNumTopk> workspace(Config<kNumTopk>(num_ranks, num_ranks * local_experts, max_tokens, runtime_topk));
+     if (workspace.config.get_num_max_m_blocks() >= 0x00ffffffu)
+         trap();
+
++#if defined(MEGA_MHC_FFN)
++    const int64_t prepared_rows_arg = max_tokens;
++    constexpr int64_t source_row = 0;
++    constexpr bool input_prepared = true;
++#else
+     const int64_t prepared_rows_arg = args[kPreparedRowsArg];
+     const int64_t source_row = args[kSourceRowArg];
+     if (prepared_rows_arg < 0)
+         trap();
+     const bool input_prepared = prepared_rows_arg > 0;
++#endif
+     uint64_t workspace_bytes = workspace.get_num_bytes();
+     FP8Buffer input_acts = workspace.input.acts;
+     if (input_prepared && static_cast<uint64_t>(prepared_rows_arg) > max_tokens) {
+         // The full-chunk input follows the fixed-capacity expert scratch.
+@@ -4001,10 +4040,15 @@
+         data<uint8_t>(args, kFirstWeightArg + 6), data<uint8_t>(args, kFirstWeightArg + 7),
+         data<uint8_t>(args, kFirstWeightArg + 8), data<uint8_t>(args, kFirstWeightArg + 9),
+         data<uint8_t>(args, kFirstWeightArg + 10), data<uint8_t>(args, kFirstWeightArg + 11));
+ #ifdef __DAV_VEC__
++#if defined(MEGA_MHC_FFN)
++    const auto* route_ids = ffn_routes(args);
++    const auto* route_weights = route_ids + max_tokens * kFfnTopK;
++#else
+     const auto* route_ids = data<uint32_t>(args, 0);
+     const auto* route_weights = data<uint32_t>(args, kRouteWeightsArg);
++#endif
+ #else
+     __gm__ const uint32_t* route_ids = nullptr;
+     __gm__ const uint32_t* route_weights = nullptr;
+ #endif
+@@ -4024,12 +4068,21 @@
+ template <bool kFullTopology>
+ __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, uint32_t active_cores)
+ {
+     using namespace deep_gemm::mega_moe::layout;
++#if defined(MEGA_MHC_FFN)
++    if (read_pypto_num_ranks(args, kPeerTableArg) != kFfnPeers || dimension(args, kFirstWeightArg, 0) != kFfnLocal)
++        trap();
++    constexpr uint32_t num_ranks = kFfnPeers;
++    constexpr int64_t local_experts_raw = kFfnLocal;
++    constexpr int64_t max_tokens_raw = kFfnRows;
++    constexpr int64_t topk_raw = kFfnTopK;
++#else
+     const uint32_t num_ranks = read_pypto_num_ranks(args, kPeerTableArg);
+     const int64_t max_tokens_raw = dimension(args, 0, 0);
+     const int64_t topk_raw = dimension(args, 0, 1);
+     const int64_t local_experts_raw = dimension(args, kFirstWeightArg, 0);
++#endif
+     if (max_tokens_raw <= 0 || max_tokens_raw > kMaxTokensPerRank || max_tokens_raw % 16 != 0 ||
+         local_experts_raw <= 0 || local_experts_raw > kNumMaxLocalExperts)
+         trap();
+     const uint32_t max_tokens = static_cast<uint32_t>(max_tokens_raw);
+@@ -4062,9 +4115,35 @@
+ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
+ {
+     const uint32_t cores = get_block_num(args);
+     if (cores == 0 || cores > deep_gemm::kNumAICores) trap();
++#ifdef MEGA_MHC_FFN
++    const auto capacity = gate_dim(args, kFfnOutput, 0);
++    if (cores != deep_gemm::kNumAICores || capacity != kFfnRows || capacity <= 0 ||
++        capacity > 64 ||
++#ifdef MHC_FIXED_ROWS
++        gate_dim(args, 0, 0) != MHC_FIXED_ROWS || MHC_FIXED_ROWS > capacity ||
++#else
++        gate_dim(args, 0, 0) <= 0 || gate_dim(args, 0, 0) > capacity ||
++#endif
++        !is_moe_window(args) || ffn_scratch_size(args) <= 0)
++        trap();
++    prepare_ffn_routes(args);
++#if defined(__DAV_VEC__)
++    // Every metadata reader can consume any producer's gate outputs.
++    constexpr uint32_t kRoutesReady = 10;
++    asc_sync_data_barrier(DSB_DDR);
++    asc_sync_inter_arrive(PIPE_MTE3, kRoutesReady);
++    asc_sync_inter_wait(PIPE_S, kRoutesReady);
++    asc_sync_data_barrier(DSB_DDR);
++#endif
++    // The gate already consumed kProjectionInputReady for every Cube.
++    // Shared W1 can use those inputs now. Its first FIX store waits for
++    // kLinear1Empty from AIV1, and routed work still needs kMetadataFull.
++    v41_official_entry::run<true>(args, cores);
++#else
+     if (cores == deep_gemm::kNumAICores)
+         v41_official_entry::run<true>(args, cores);
+     else
+         v41_official_entry::run<false>(args, cores);
+-}
++#endif
++}
+diff --git a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/pd6_ffn.cpp b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/pd6_ffn.cpp
+new file mode 100644
+--- /dev/null
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/pd6_ffn.cpp
+@@ -0,0 +1,19 @@
++/*
++ * Copyright (c) PyPTO Contributors.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++
++// a0044b21 decode_ffn_kernel with the native PD6 gate and dynamic live rows.
++#define MEGA_MHC_FFN
++#define deep_gemm v41_mhc_gemm
++constexpr unsigned kFfnRows = 64, kFfnExperts = 384, kFfnTopK = 6;
++constexpr unsigned kFfnPeers = 8, kFfnLocal = 48;
++#include "pd6_gate.cpp"
++#undef deep_gemm
++#include "megamoe.cpp"

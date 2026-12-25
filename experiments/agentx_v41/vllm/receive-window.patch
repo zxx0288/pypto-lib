@@ -1,0 +1,54 @@
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -67,6 +67,8 @@
+
+
+ class Scheduler(SchedulerInterface):
++    _pd_receive_window = None  # opt-in D consumer, no change for other schedulers
++
+     def __init__(
+         self,
+         vllm_config: VllmConfig,
+@@ -688,7 +690,9 @@
+                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+                 # in `running` but still hold a model-runner request slot.
+                 num_running = len(self.running) + self.num_waiting_for_streaming_input
+-                if num_running >= self.max_num_running_reqs:
++                receive_only = num_running >= self.max_num_running_reqs
++                window = self._pd_receive_window
++                if receive_only and window is None:
+                     break
+
+                 request_queue = self._select_waiting_queue_for_scheduling()
+@@ -696,6 +700,13 @@
+
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
++
++                if window is not None and not window(request, num_running):
++                    break
++                # Never promote completed KV or admit a compute row at capacity.
++                if receive_only and (request.status != RequestStatus.WAITING
++                                     or request.num_computed_tokens):
++                    break
+
+                 # try to promote blocked statuses while traversing skipped queue.
+                 if self._is_blocked_waiting_status(
+@@ -863,6 +874,8 @@
+                 new_encoder_compute_budget = encoder_compute_budget
+                 pad_spec_decode = False
+
++                if receive_only and not load_kv_async:
++                    break
+                 if load_kv_async:
+                     # KVTransfer: loading remote KV, do not allocate for new work.
+                     assert num_external_computed_tokens > 0
+@@ -985,6 +998,8 @@
+                 )
+
+                 if new_blocks is None:
++                    if window is not None and load_kv_async:
++                        window.declined(request)
+                     # The request cannot be scheduled.
+
+                     # NOTE: we need to untouch the request from the encode cache

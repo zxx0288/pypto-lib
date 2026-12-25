@@ -1,0 +1,44 @@
+--- a/models/deepseek_v4_1_flash_pd6/sample.py
++++ b/models/deepseek_v4_1_flash_pd6/sample.py
+@@ -261,5 +261,15 @@
+             if top_p < COMPACT_MIN_PROB:
+                 target_mass = pl.cast(COMPACT_MIN_PROB, pl.FP32)
+-            for step in pl.range(COMPACT_SEARCH_ROUNDS):
++            rounds = pl.cast(COMPACT_SEARCH_ROUNDS, pl.INDEX)
++            if verify_enabled:
++                # Only nonnegative weights enter the three masked reductions.
++                # If even the full row misses, every probe misses. After 16
++                # quarter splits the last q0 equals MIN_PROB, so hi_mass is
++                # the full cleaned mass. Keep quota, ties and renormalization.
++                full_mass = pl.tile.read(lse_state, [2 * COMPACT_LANES_TILE])
++                if full_mass < target_mass:
++                    hi_mass = full_mass
++                    rounds = pl.cast(0, pl.INDEX)
++            for step in pl.range(rounds):
+                 with pl.reg_scope():
+                     search_mask = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+@@ -776,5 +786,4 @@
+     row_to_req = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+     prepare_read_rows(proposals, active_widths, read_rows, is_verify, row_to_req)
+-    candidate = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
+     accepted = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT8)
+     logprobs = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.FP32)
+@@ -799,6 +808,4 @@
+             seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+         )
+-    with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
+-        candidate = lookup_aiv(target_ids, selected, candidate, False)
+     with pl.spmd(pl.min(64, COMPACT_ROWS), name_hint="compact_pack_decisions"):
+         worker = pl.tile.get_block_idx()
+@@ -807,5 +814,10 @@
+             request = pl.read(row_to_req, [row])
+             if request >= 0:
+-                pl.tile.write(out, [0, 0], pl.read(candidate, [row]))
++                # Materialize only live token IDs in the existing pack task.
++                compact_id = pl.read(selected, [row])
++                token = pl.cast(-1, pl.INT32)
++                if compact_id >= 0 and compact_id < COMPACT_TOPK:
++                    token = pl.read(target_ids, [row, pl.cast(compact_id, pl.INDEX)])
++                pl.tile.write(out, [0, 0], token)
+                 if pl.read(is_verify, [row]) != 0:
+                     decision = pl.cast(-1, pl.INT32)

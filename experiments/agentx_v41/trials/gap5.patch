@@ -1,0 +1,59 @@
+--- a/launch_online_dp.py
++++ b/launch_online_dp.py
+@@ -97,6 +97,19 @@
+     subprocess.run(command, check=True)
+
+
++def window_environment():
++    # window.sh validates its installed adapter at the recorded image root.
++    # Keep the privately verified plugin path for the actual inference ranks.
++    env = os.environ.copy()
++    expected = os.path.join(env['U'], 'reverse', 'plugin')
++    entries = env['PYTHONPATH'].split(os.pathsep)
++    if entries.count(expected) != 1:
++        raise RuntimeError("Missing or duplicate private plugin path")
++    entries.remove(expected)
++    env['PYTHONPATH'] = os.pathsep.join(entries)
++    return env
++
++
+ if __name__ == "__main__":
+     if not os.path.exists(template_path):
+         print(f"Template file {template_path} does not exist.")
+@@ -120,7 +133,7 @@
+         subprocess.run([
+             "bash", os.environ["AGENTX_WINDOW_SCRIPT"], "npu", "--cards",
+             ",".join(map(str, assigned)),
+-        ], check=True)
++        ], check=True, env=window_environment())
+     processes = []
+     num_cards = dp_size_local * tp_size
+     for i in range(dp_size_local):
+--- a/prepare.py
++++ b/prepare.py
+@@ -35,6 +35,25 @@
+ configure(P('decode.sh'))
+ s=(L/'launch_online_dp.py').read_text().replace('"../../adapt027/diagnostics/window.sh"',repr(str(D/'adapt027/diagnostics/window.sh')))
+ assert '../../' not in s
++needle='        ], check=True)'
++assert s.count(needle)==1 and s.count('diagnostics/window.sh')==1
++s=s.replace(needle,'        ], check=True, env=window_environment())')
++anchor='if __name__ == "__main__":'
++assert s.count(anchor)==1
++s=s.replace(anchor,'''def window_environment():
++    # window.sh validates its installed adapter at the recorded image root.
++    # Keep the privately verified plugin path for the actual inference ranks.
++    env = os.environ.copy()
++    expected = os.path.join(env['U'], 'reverse', 'plugin')
++    entries = env['PYTHONPATH'].split(os.pathsep)
++    if entries.count(expected) != 1:
++        raise RuntimeError("Missing or duplicate private plugin path")
++    entries.remove(expected)
++    env['PYTHONPATH'] = os.pathsep.join(entries)
++    return env
++
++
++'''+anchor)
+ P('launch_online_dp.py').write_text(s)
+ src=P("inputs.json")
+ data=json.loads(src.read_bytes())

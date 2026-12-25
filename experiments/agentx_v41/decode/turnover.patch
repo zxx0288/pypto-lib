@@ -1,0 +1,605 @@
+diff --git a/integration/overlay/wzc_online/buffers.py b/integration/overlay/wzc_online/buffers.py
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -261,7 +261,7 @@
+     def check_import_batch(self, arrivals):
+         return PendingImport.check_batch(arrivals)
+
+-    def start_private_reset(self, fence, inputs, event, *, worker=None, req=None):
++    def start_private_reset(self, fence, inputs, event, *, worker=None, req=None, single_flags=False):
+         if self._reset_stream is None:
+             return
+         # Only private destinations are dereferenced here. The normal handoff
+@@ -277,7 +277,7 @@
+             raise RuntimeError("Private reset has no independent slot or stream")
+         dirty = None if self._dirty_ends is None else self._dirty_ends[slot]
+         if req is not None and PendingImport.source(req) is not None:
+-            self._start_import(worker, req, fence, inputs, event, dirty)
++            self._start_import(worker, req, fence, inputs, event, dirty, single_flags=single_flags)
+             return
+         reset = PrivateReset(self.values, self.plan, inputs.key, inputs.length, self.context, dirty)
+         if event.query() or not self.routes.reserve_private(fence, inputs.key):
+@@ -287,7 +287,7 @@
+         inputs.reset = reset
+         reset.enqueue(self._reset_stream)
+
+-    def _start_import(self, worker, req, fence, inputs, event, dirty):
++    def _start_import(self, worker, req, fence, inputs, event, dirty, *, single_flags=False):
+         self.verify()
+         if inputs.key != req.key or inputs.used or inputs.length != req.computed:
+             raise RuntimeError("Stale KV import destination")
+@@ -318,6 +318,12 @@
+                 allow_requantize=requantize, draft_start=req.computed, metrics=pending.errors,
+                 direct_history=True, defer_checks=True, prepared=inputs, dirty_end=dirty, validated=local,
+                 hint=req.private.get(FIELD), decisions=pending.decisions)
++            if single_flags:
++                # Include validation D2H in the producer event. A later flags.cpu()
++                # must not drain the graph stream while it is running the old wave.
++                flags, finish = pending.result
++                if flags is not None:
++                    pending.result = (flags.to("cpu", non_blocking=True), finish)
+             pending.done.record(self._reset_stream)
+         pending.host_us = (time.perf_counter_ns() - begin) // 1000
+         pending.old_pending = not event.query()
+diff --git a/integration/overlay/wzc_online/k5_probe.py b/integration/overlay/wzc_online/k5_probe.py
+new file mode 100644
+--- /dev/null
++++ b/integration/overlay/wzc_online/k5_probe.py
+@@ -0,0 +1,54 @@
++"""Optional K5 diagnostics. Never infer acceptance from equal token IDs."""
++import os
++
++import torch
++
++from .protocol import WIDTH
++
++STRIDE = int(os.getenv("PD_K5_AUDIT_STRIDE", "0"))
++if STRIDE < 0:
++    raise ValueError("PD_K5_AUDIT_STRIDE must be non-negative")
++
++
++def classify(width, published, decisions, accepted, first):
++    """Mirror decode_accept up to the first non-accept, ignoring bonus and padding."""
++    if not 1 <= width <= WIDTH or published not in (0, 1):
++        raise RuntimeError("Invalid K5 proposal metadata")
++    supply = width - 1
++    if len(decisions) < supply or (first and (supply or accepted != 1)):
++        raise RuntimeError("Invalid first row or incomplete K5 sample")
++    matched = 0
++    for decision in decisions[:supply]:
++        # compact_pack_decisions uses +1 for accept, -1 for reject, 0 for non-verify rows.
++        if decision not in (-1, 1):
++            raise RuntimeError("Invalid K5 rejection flag")
++        if decision == -1:
++            break
++        matched += 1
++    if matched + 1 != accepted:
++        raise RuntimeError("Sampled K5 decisions disagree with actual acceptance")
++    return dict(first=first, supplied=supply, published=published, matched=matched,
++                rejected_at=matched + 1 if matched < supply else None)
++
++
++class Probe:
++    """Read only existing output buffers on the graph stream into one of two host slots."""
++    def __init__(self, values):
++        self.host = {name: torch.empty_like(values[name], device="cpu", pin_memory=True)
++                     for name in ("active_widths", "committed", "target_sampled_ids")}
++        self.first = set()
++
++    def enqueue(self, values, n, first):
++        self.first = {item[0] for item in first}
++        for name, host in self.host.items():
++            size = n * WIDTH if name == "target_sampled_ids" else n
++            host[:size].copy_(values[name][:size], non_blocking=True)
++
++    def read(self, counts):
++        # Called only after the payload event. No token, prompt or seed is logged.
++        n = len(counts)
++        decisions = self.host["target_sampled_ids"][:n * WIDTH, 1].tolist()
++        widths = self.host["active_widths"][:n].tolist()
++        published = self.host["committed"][:n].tolist()
++        return [classify(widths[i], published[i], decisions[i*WIDTH:(i+1)*WIDTH], count,
++                         i in self.first) for i, count in enumerate(counts)]
+diff --git a/integration/overlay/wzc_online/rank.py b/integration/overlay/wzc_online/rank.py
+--- a/integration/overlay/wzc_online/rank.py
++++ b/integration/overlay/wzc_online/rank.py
+@@ -1,6 +1,7 @@
+ import torch
+ from dspark_kernel import rank_local_stage
+ from v41_rank import DecodeRank
++from . import k5_probe
+ from .buffers import BatchState
+ from .memory import snapshot, unique_storage
+ from .protocol import service_slots
+@@ -15,6 +16,9 @@
+             for name in ("accepted_counts", "accepted_ids")
+         ]
+         self.done = torch.npu.Event()
++        self.probe = k5_probe.Probe(values) if k5_probe.STRIDE else None
++        self.traced = False
++        self.sample = None
+         self.size = None
+
+     def collect(self):
+@@ -30,6 +34,8 @@
+         n = self.size
+         counts = self.counts[:n].tolist()
+         tokens = self.tokens[:n].tolist()
++        if self.traced:
++            self.sample = self.probe.read(counts)
+         self.size = None
+         return list(zip(counts, tokens, strict=True))
+
+@@ -46,6 +52,7 @@
+                 self.stream = torch.npu.current_stream()
+                 self.slots = [Readback(self.request.values) for _ in range(2)]
+                 self.next_slot = 0
++                self._probe_wave = 0
+             self.kv_ready = False
+             self._prepared = None
+         except BaseException:
+@@ -154,6 +161,12 @@
+             slot.tokens[:n].copy_(v["accepted_ids"][:n], non_blocking=True)
+         if torch.npu.current_stream() != self.stream:
+             raise RuntimeError("K5 stream changed during readback")
++        if k5_probe.STRIDE:
++            self._probe_wave += 1
++            slot.sample = None
++            slot.traced = n > 0 and self._probe_wave % k5_probe.STRIDE == 0
++            if slot.traced:
++                slot.probe.enqueue(v, n, self._first_rows)
+         slot.done.record(self.stream)
+         slot.size = n
+         self.next_slot ^= 1
+diff --git a/integration/overlay/wzc_online/turnover.py b/integration/overlay/wzc_online/turnover.py
+new file mode 100644
+--- /dev/null
++++ b/integration/overlay/wzc_online/turnover.py
+@@ -0,0 +1,145 @@
++"""One ordered transition on the D graph stream, with no speculative retirement."""
++import os
++from copy import copy
++
++import torch
++
++from .protocol import WIDTH
++
++ENABLED = os.getenv("PD_SAFE_TURNOVER") == "1"
++
++
++def _survivors(ledger, batch, issued, arriving, settling):
++    """Run the ordinary K5 guard on the unchanged, previously submitted rows."""
++    keys = tuple(key for key, _ in issued)
++    peers = {key[0] for key in keys}
++    if not keys or len(peers) != len(keys) or not peers <= ledger.live.keys():
++        return "identity"
++    if any(not ledger.live[key[0]].ready or ledger.live[key[0]].replay_key != entry
++           for key, entry in zip(keys, issued, strict=True)):
++        return "changed_owner"
++    inactive = ledger.live.keys() - peers
++    if batch.finished_req_ids != inactive or any(
++        not ledger.live[rid].ready or ledger.live[rid].remaining != 0
++        or ledger.epochs[ledger.live[rid].slot] != ledger.live[rid].generation for rid in inactive
++    ):
++        return "unsettled_exit"
++    if not arriving and not inactive and not settling:
++        return "no_transition"
++    if arriving & (ledger.live.keys() | ledger.origins.keys()):
++        return "duplicate"
++    if len(peers) + len(arriving) > ledger.capacity or len(arriving) != len(batch.scheduled_new_reqs):
++        return "capacity"
++    if set(batch.num_scheduled_tokens) != peers | arriving:
++        return "membership"
++    if tuple(r for r in batch.num_scheduled_tokens if r in peers) != tuple(k[0] for k in keys):
++        return "survivor_order"
++    if batch.total_num_scheduled_tokens != sum(batch.num_scheduled_tokens.values()):
++        return "total_width"
++    if not batch.scheduled_spec_decode_tokens.keys() <= batch.num_scheduled_tokens.keys():
++        return "spec_rows"
++    if batch.preempted_req_ids or getattr(batch, "kv_cache_block_copies", None):
++        return "native_change"
++    check = copy(batch)
++    check.finished_req_ids = set()
++    check.scheduled_new_reqs = []
++    check.num_scheduled_tokens = {k: v for k, v in batch.num_scheduled_tokens.items() if k in peers}
++    check.total_num_scheduled_tokens = sum(check.num_scheduled_tokens.values())
++    check.scheduled_spec_decode_tokens = {
++        k: v for k, v in batch.scheduled_spec_decode_tokens.items() if k in peers
++    }
++    packet = getattr(batch, "private_circle_metadata", None)
++    if packet:
++        if not packet.keys() <= peers | arriving:
++            return "metadata"
++        check.private_circle_metadata = {k: v for k, v in packet.items() if k in peers}
++    view = copy(ledger)
++    view.live = {rid: ledger.live[rid] for rid in peers}
++    return view.pipeline_blocker(check, terminal=True)
++
++
++def admit(worker, batch, join):
++    """Under the ledger lock. No page or owner changes on a normal fallback."""
++    if not worker.online.capture or worker._pool is None or worker.pending is not None:
++        return None, "mode"
++    ticket = worker._issued_ticket
++    if (worker._flight is None or worker._flight.done() or not worker._issued_keys
++            or ticket is None or worker._settle_event is None
++            or worker._settle_event is not ticket.done or ticket.done.query()):
++        return None, "no_live_read"
++    if getattr(ticket, "traced", False):
++        return None, "probe_wave"
++    arrivals = {row.req_id for row in batch.scheduled_new_reqs}
++    ledger, state = worker.ledger, worker.online.request
++    reason = _survivors(ledger, batch, worker._issued_keys, arrivals, worker._settle_pending)
++    if reason:
++        return None, reason
++    keys = tuple(key for key, _ in worker._issued_keys)
++    routes, stream = state.routes, worker.online.stream
++    if (state._binding != worker._issued_keys or state._upload_failed
++            or any(state.owners[r.slot] != r.key for r in ledger.live.values())
++            or stream != torch.npu.current_stream() or routes.upload.stream != stream):
++        return None, "binding"
++    if arrivals:
++        if (len(arrivals) != 1 or join is None or len(join.arrivals) != 1
++                or join.shadow is None or join.shadow is not routes.shadow
++                or not routes.back.stage_only or join.order != tuple(batch.num_scheduled_tokens.items())
++                or tuple(q.replay_key for q in join.rows if q.bound) != worker._issued_keys):
++            return None, "no_private_plan"
++        new, = join.arrivals
++        item = join.inputs.get(new.key)
++        metadata = (getattr(batch, "private_circle_metadata", None) or {}).get(new.rid)
++        # Ledger.plan already validated plain or padded FIRST_TARGET_ONLY. Recheck the
++        # exact reservation, since the scheduler may reserve all six positions.
++        width = batch.num_scheduled_tokens.get(new.rid)
++        drafts = batch.scheduled_spec_decode_tokens.get(new.rid, [])
++        if (new.rid not in arrivals or not metadata or not metadata.get("pd_ready_import")
++                or new.private != metadata or new.bound or new.slot in {k[1] for k in keys}
++                or item is None or item.reset is not None or item.imported is None
++                or item.imported.key != new.key or item.imported.used
++                or item.imported.proof is None or item.imported.source(new) != item.imported.proof
++                or width not in (1, WIDTH) or drafts != [-1] * (width - 1)):
++            return None, "no_receipt"
++        if not routes.order_import(keys, ticket, stream, new.key, join.fences[new.slot]):
++            return None, "reader_changed"
++        kind = "join"
++    else:
++        old = tuple(ledger.live[rid].key for rid in batch.finished_req_ids)
++        if join is not None or not routes.continuing(keys, old):
++            return None, "exit_busy"
++        if not old:
++            # Delivery-only guard has cleared; the same active identities remain.
++            return "resume", None
++        kind = "exit"
++    # The result thread holds the prior ledger explicitly. Keep surviving objects
++    # shared so commits made under the same lock decrement the authoritative budget.
++    nxt = copy(ledger)
++    nxt.live = ledger.live.copy()
++    nxt.epochs = list(ledger.epochs)
++    nxt.origins = ledger.origins.copy()
++    worker.ledger = nxt
++    return kind, None
++
++
++def protect_upload(worker, stream):
++    """Keep pinned mirrors untouched until their last same-stream H2D has completed."""
++    routes = worker.online.request.routes
++    upload = routes.upload
++    upload.check_stream()
++    if (stream != upload.stream or worker._upload_fence is not None
++            or routes.shadow is not None or not routes.back.stage_only):
++        raise RuntimeError("Unexpected stream or busy upload mirrors")
++    fence = torch.npu.Event()
++    fence.record(stream)
++    worker._upload_fence = fence
++    upload.pending = False
++    routes.back.pending = False
++
++
++def reuse_upload(worker):
++    """Runs before any new prepare, bind or mirror mutation, outside the ledger lock."""
++    fence = worker._upload_fence
++    if fence is not None:
++        if not fence.query():
++            fence.synchronize()
++        worker._upload_fence = None
+diff --git a/integration/overlay/wzc_online/worker.py b/integration/overlay/wzc_online/worker.py
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -20,6 +20,7 @@
+ from vllm.v1.outputs import AsyncModelRunnerOutput
+ from vllm_ascend.worker.worker import NPUWorker
+
++from . import turnover
+ from .protocol import WIDTH, service_slots, Ledger, check_config, merge_output, verify_receipt
+
+ log = logging.getLogger("vllm.wzc_online")
+@@ -159,6 +160,13 @@
+         reserved = torch.npu.memory_reserved()
+         with torch.inference_mode(False):
+             self.online = OnlineRank(self.group, self)
++            if turnover.ENABLED or os.getenv("PD_K5_AUDIT_STRIDE"):
++                from . import k5_probe
++                audit("turnover_config", rank=self.online.rank, capacity=self.ledger.capacity,
++                      enabled=turnover.ENABLED, audit_stride=k5_probe.STRIDE, prepare=_PREPARE_JOIN,
++                      single=_SINGLE, private_reset=_PRIVATE_RESET, early_import=_EARLY_IMPORT,
++                      shadow=_SHADOW, direct=os.getenv("PD_DIRECT_TABLES") == "1",
++                      module=str(Path(turnover.__file__).resolve()))
+             from .transfer_four import _window_lut
+             from .device_pack import prepare
+             from dspark_kernel import rank_local_stage
+@@ -196,9 +204,13 @@
+             self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="online-k5")
+             self._pool.submit(bind_thread).result()
+
++    _issued_ticket = None
++    _upload_fence = None
++
+     def _drain(self):
+         if self._flight is not None:
+             self._flight.result()
++            self._issued_ticket = None
+             self._flight = None
+             self._settle_event = None
+             self._settle_pending = False
+@@ -293,7 +305,7 @@
+               masks=sum(m is not None for m in masks))
+         return stats
+
+-    def _bind_rows(self, rows, prepared=None):
++    def _bind_rows(self, rows, prepared=None, *, ordered=False):
+         # The stream orders all copies before replay. Publish to the local
+         # binding only. Any upload or peer error quarantines the entire route
+         # set before issue, so failed ownership is never reused.
+@@ -316,7 +328,10 @@
+         finally:
+             stream, self._copy_stream = self._copy_stream, None
+             if stream is not None:
+-                self.online.request.wait_upload(stream)
++                if ordered:
++                    turnover.protect_upload(self, stream)
++                else:
++                    self.online.request.wait_upload(stream)
+
+     def _note_gate(self, n, blocker, defer):
+         bucket = f"{n}/{blocker or ('defer' if defer else 'peer')}"
+@@ -382,19 +397,36 @@
+                     if fence is None or item is None or self._flight.done():
+                         continue
+                     if early:
+-                        request.start_private_reset(fence, item, self._settle_event, worker=self, req=req)
++                        if turnover.ENABLED and len(arrivals) == 1:
++                            request.start_private_reset(fence, item, self._settle_event,
++                                                        worker=self, req=req, single_flags=True)
++                        else:
++                            request.start_private_reset(fence, item, self._settle_event, worker=self, req=req)
+                     else:
+                         request.start_private_reset(fence, item, self._settle_event)
+         return PendingJoin(fences, clone, poll, rows, arrivals, tuple(batch.num_scheduled_tokens.items()),
+                            inputs, shadow)
+
+-    def _plan(self, batch, staged=None, join=None):
++    def _plan(self, batch, staged=None, join=None, *, transition=None):
+         """Retire exactly the generations removed by the native scheduler."""
+         self.online.request.routes.check_writes(batch)
+         if join is None and not (batch.finished_req_ids or batch.preempted_req_ids):
+             return self.ledger.plan(batch, staged)
+-        if self._flight is not None:
++        if self._flight is not None and transition is None:
+             raise RuntimeError("Cannot retire a slot with an outstanding decode")
++        if transition == "exit":
++            # Keep the existing reader attached. Only owners absent from that
++            # reader, with zero remaining and confirmed retirement, can leave.
++            state = self.online.request
++            issued = tuple(key for key, _ in self._issued_keys)
++            spent = [self.ledger.live[rid].key for rid in batch.finished_req_ids]
++            result = self.ledger.plan(batch, staged)
++            if tuple(req.replay_key for req in result[1]) != self._issued_keys:
++                raise RuntimeError("Changed survivor binding during exit")
++            state.routes.release_spent(spent, issued)
++            for key in spent:
++                state.owners[key[1]] = None
++            return result
+         if join is not None:
+             fences, clone = join.fences, join.clone
+             request = self.online.request
+@@ -529,6 +561,10 @@
+                             self.ledger.live[rid].replay_key for rid in batch.num_scheduled_tokens)
+                         if keys != self._issued_keys:
+                             blocker = "binding_changed"
++                entry_reason = blocker
++                transition = rejected = old_event = None
++                if turnover.ENABLED:
++                    turnover.reuse_upload(self)
+                 late_drain = self._empty_admit_safe(batch, blocker)
+                 join = None
+                 join_ns = 0
+@@ -559,7 +595,13 @@
+                         self._drain()
+                         raise
+                     host_ns = time.perf_counter_ns() - begin
+-                if blocker is not None and not late_drain:
++                if (turnover.ENABLED and _PREPARE_JOIN and not post and not late_drain
++                        and blocker in ("finished", "scheduled_new", "pending_delivery") and batch is not None):
++                    with self._lock:
++                        transition, rejected = turnover.admit(self, batch, join)
++                        if transition is not None:
++                            old_event = self._issued_ticket.done
++                if transition is None and blocker is not None and not late_drain:
+                     t0 = time.perf_counter_ns()
+                     self._drain()
+                     drain_ns = time.perf_counter_ns() - t0
+@@ -586,7 +628,7 @@
+                         if (_ASYNC_TAIL and blocker in ("remaining", "live_mismatch", "total_width")
+                                 and self._flight is None and self._pool is not None and self.online.capture):
+                             settle = self.ledger.can_settle(batch)
+-                        poll, rows = self._plan(batch, staged, join)
++                        poll, rows = self._plan(batch, staged, join, transition=transition)
+                         order = list(batch.num_scheduled_tokens)
+                     blocker = blocker or ("not_captured" if not self.online.capture
+                                           else self.ledger.defer_blocker(rows, terminal=True))
+@@ -616,7 +658,10 @@
+                 self._check_flight()
+                 polled = time.perf_counter_ns()
+                 # No generation admission implies no pending import stream.
+-                bound = self._bind_rows(rows, join.inputs if join else None) if first else self.online.bind(rows, wait=True)
++                if first:
++                    bound = self._bind_rows(rows, join.inputs if join else None, ordered=transition == "join")
++                else:
++                    bound = self.online.bind(rows, wait=True)
+                 bound_ns = time.perf_counter_ns()
+                 self._wave_id += 1
+                 wave = self._wave_id
+@@ -628,13 +673,18 @@
+             voted = time.perf_counter_ns()
+             overlap = defer and self._flight is not None and not self._flight.done()
+             with launch:
++                before_readback = old_event is not None and not old_event.query()
+                 ticket = self.online.issue(bound)
+                 submitted = time.perf_counter_ns()
++                enqueued_before_readback = old_event is not None and not old_event.query()
+         confirmed = time.perf_counter_ns()
+-        if _WINDOW_TIMES and (first or blocker or after_settle or wave % 256 == 0 or
++        if _WINDOW_TIMES and (transition or rejected or first or blocker or after_settle or wave % 256 == 0 or
+                               (rows and not overlap and voted - started > 4_000_000)):
+             audit("wave_timing", wave=wave, rank=self.online.rank, rows=len(rows),
+                   first=first, reason=blocker, deferred=defer, tail=tail,
++                  entry_reason=entry_reason, retired=len(batch.finished_req_ids) if batch else 0,
++                  transition=transition, turnover_fallback=rejected, early_before_readback=before_readback,
++                  early_enqueued_before_readback=enqueued_before_readback,
+                   settle=settle, after_settle=after_settle,
+                   join_prepared=join is not None, join_live=join_live, join_us=join_ns//1000,
+                   private_reset_bytes=sum(x.nbytes for x in resets), reset_wait_us=reset_wait_ns//1000,
+@@ -671,8 +721,10 @@
+                     if not req.bound:
+                         self.ledger.mark_first_queued(req)
+             self._issued_keys = tuple(req.replay_key for req in rows)
++            if turnover.ENABLED:
++                self._issued_ticket = ticket
+             self._flight = self._pool.submit(self._complete, ticket, tuple(rows), answers, order, out,
+-                                              wave, True, overlap)
++                                              wave, True, overlap, self.ledger)
+             self._settle_event = getattr(ticket, "done", None) if _PREPARE_JOIN else None
+             self._settle_pending = settle
+             if order is not None:
+@@ -690,30 +742,38 @@
+             self.online.request.routes.quarantine()
+             raise
+
+-    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap):
++    def _validated_output(self, ticket, rows, answers, order, out, wave, deferred, overlap, ledger=None):
++        # Use the exact generation map at submission, including zero-output placeholders.
++        if ledger is None:
++            ledger = self.ledger
+         from dspark_kernel import rank_local_stage
+         merged = None
+         with rank_local_stage(self._result_group, "validate K5 output before delivery", status=self._result_status):
+             results = ticket.collect() if ticket is not None else []
+             with self._lock:
+                 for req, (count, ids) in zip(rows, results, strict=True):
+-                    tokens = self.ledger.preview(req, count, ids)
++                    tokens = ledger.preview(req, count, ids)
+                     answers[req.rid] = tokens
+                 if order is not None:
+                     for rid in order:
+-                        if rid not in answers and self.ledger.live[rid].remaining:
++                        if rid not in answers and ledger.live[rid].remaining:
+                             raise RuntimeError("Missing request result")
+             for req, (count, _) in zip(rows, results, strict=True):
+                 audit("verified", key=tag(req.rid), slot=req.slot, generation=req.generation,
+                       wave=wave, deferred=deferred, overlap=overlap,
+                       accepted=count, emitted=len(answers[req.rid]), capture=self.online.capture)
++            samples = getattr(ticket, "sample", None)
++            if samples is not None:
++                for req, sample in zip(rows, samples, strict=True):
++                    audit("k5_decision", wave=wave, rank=self.online.rank, key=tag(req.rid),
++                          slot=req.slot, generation=req.generation, emitted=len(answers[req.rid]), **sample)
+             if order is not None:
+                 merged = merge_output(out, order, answers)
+         # First-step budget and ownership become visible only after all
+         # rows and peer completions have validated successfully.
+         with self._lock:
+             for req in rows:
+-                self.ledger.commit(req, answers[req.rid])
++                ledger.commit(req, answers[req.rid])
+         return merged
+
+     def _empty_poll_safe(self, batch):
+diff --git a/integration/overlay/wzc_online/worker_routes.py b/integration/overlay/wzc_online/worker_routes.py
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -202,6 +202,7 @@
+         self.context = context
+         self.lock = Lock()
+         self.reads = set()
++        self.ordered_read = None
+         self.private_writer = {}
+         self.shadow = None
+         self.back = None
+@@ -321,6 +322,9 @@
+         copies = getattr(batch, "kv_cache_block_copies", None)
+         if not zeros and not copies:
+             return
++        with self.lock:
++            if self.ordered_read is not None:
++                raise RuntimeError("Native write during an ordered import")
+         writes = set(zeros or ())
+         writes.update(item.dst_block_id for item in copies or ())
+         with self.lock:
+@@ -338,6 +342,31 @@
+         if self.private_writer:
+             raise RuntimeError("Private slot is being reset")
+         self.live[key] = self.pending.pop(key)
++
++    def order_import(self, issued, ticket, stream, key, fence):
++        """Retain the old pages through D2H. Only a disjoint, reserved writer can advance."""
++        with self.lock:
++            self._check()
++            if (self.ordered_read is not None or self.active != issued or self.pending
++                    or stream != self.upload.stream or stream != torch.npu.current_stream()
++                    or self.shadow is None or len(self.reads) != 1
++                    or set(self.private_writer) != {key[1]} or self.private_writer[key[1]][0] is not fence
++                    or self.private_writer[key[1]][1] != key or fence.readers != issued
++                    or fence.epoch != self.epoch or fence.generation != self.generation
++                    or set(self.live) != set(issued) | set(fence.retiring)
++                    or any(k[1] == key[1] or k[0] == key[0] for k in issued)):
++                return False
++            read, = self.reads
++            if (read is not ticket.read or read.tracker is not self or read.owners != issued
++                    or read.generation != self.generation or ticket.done.query()
++                    or read.pages != tuple(self.protected[k] for k in issued)):
++                return False
++            # All table writes and graph replays are made by the same submitter
++            # on the recording stream. The event follows the old payload copies.
++            stream.wait_event(ticket.done)
++            self.ordered_read = read
++            self.reads.remove(read)
++            return True
+
+     def require_drained(self):
+         with self.lock:
+@@ -458,6 +487,8 @@
+             self._check()
+             if self.reads or self.private_writer:
+                 raise RuntimeError("Native read still in flight")
++            if self.ordered_read is not None and key in self.ordered_read.owners:
++                raise RuntimeError("Ordered reader still owns this slot")
+             if key in self.active:
+                 # A retry can publish a new allocation under the same owner.
+                 # A previously prepared launch must never survive retirement.
+@@ -636,6 +667,9 @@
+
+     def confirm(self, ticket):
+         with self.lock:
++            if ticket is not None and ticket is self.ordered_read:
++                self.ordered_read = None
++                return
+             if ticket not in self.reads:
+                 raise RuntimeError("Stale completion event")
+             self.reads.remove(ticket)
+@@ -650,6 +684,7 @@
+         synchronize()
+         with self.lock:
+             self.reads.clear()
++            self.ordered_read = None
+             self.private_writer.clear()
+             self.shadow = self.back = None
+             self.import_pages = frozenset()

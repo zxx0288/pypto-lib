@@ -1,0 +1,510 @@
+--- a/integration/overlay/wzc_online/buffers.py
++++ b/integration/overlay/wzc_online/buffers.py
+@@ -552,7 +552,7 @@
+         binding = tuple(entries)
+         changed = binding != self._binding
+         if not changed:
+-            self._row_preview = None
++            self._row_preview = self._short_preview = None
+         self._used_long_bank = False
+         if changed:
+             self.routes.require_drained()
+@@ -582,10 +582,11 @@
+     _used_long_bank = False
+     _row_preview = None
+     _row_scratch = None
++    _short_preview = None
+
+     def preview_binding(self, rows):
+         """Prepare private mirrors and optional private DMA while A is in use."""
+-        self._row_preview = None
++        self._row_preview = self._short_preview = None
+         if not GAPS or self.capacity != 8 or self._binding is None or self._upload_failed:
+             return False
+         previous = self._binding
+@@ -633,6 +634,21 @@
+                         local[row] = current[row]
+         self._row_preview = previous, binding, dirty, span
+         if self._long_bank is not None:
++            # The direct pinned mirrors are independent of the private long
++            # bank. The previous wave must have confirmed their upload before
++            # it issued. An abandoned preview is harmless: direct binding always
++            # overwrites the complete short mirror before consuming it.
++            if not self.routes.upload.pending:
++                short = []
++                for name in self._tables:
++                    if name in dirty and name in self.values and name not in _LONG_TABLES:
++                        pinned = self._staging.get(name)
++                        if pinned is None:
++                            break
++                        pinned.copy_(scratch._tables[name])
++                        short.append((self.values[name], pinned))
++                else:
++                    self._short_preview = tuple(short)
+             self._long_bank.stage(self._row_preview, scratch._tables)
+         return True
+
+@@ -702,6 +718,7 @@
+
+     def _upload_tables(self, binding, previous):
+         prepared, self._row_preview = self._row_preview, None
++        short, self._short_preview = self._short_preview, None
+         if prepared is not None and previous is prepared[0] and binding == prepared[1]:
+             # Called only after occupancy, generation and route drain validation.
+             dirty, span = prepared[2:]
+@@ -713,6 +730,10 @@
+                     current[span] = local[span]
+                 else:
+                     current[...] = local
++            if self._used_long_bank and short is not None:
++                for dest, pinned in short:
++                    dest.copy_(pinned, non_blocking=True)
++                return
+         else:
+             dirty, span = self._update_rows(binding, previous)
+         for name, table in self._tables.items():
+--- a/integration/overlay/wzc_online/rank.py
++++ b/integration/overlay/wzc_online/rank.py
+@@ -74,7 +74,14 @@
+         if self.capture:
+             for n in range(self.capacity + 1):
+                 self.request.size(n)
+-                self.record()
++                if self.capacity == 8:
++                    self.kernel.k5_capture_bucket = 0x05080000 + n * 6
++                    try:
++                        self.record()
++                    finally:
++                        self.kernel.k5_capture_bucket = None
++                else:
++                    self.record()
+                 self.graphs[n], self.graph = self.graph, None
+                 snapshot(self.rank, "captured", rows=n)
+             self.request.size(0)
+--- a/integration/overlay/wzc_online/worker.py
++++ b/integration/overlay/wzc_online/worker.py
+@@ -373,6 +373,10 @@
+                     raise RuntimeError("Expected a vacant replacement slot")
+                 fences[req.slot] = next(iter(fences.values())).for_vacancy(req.key)
+         if GAPS and self.ledger.capacity == 8 and _PRIVATE_RESET:
++            # Enqueue the upload into the private row bank before the longer
++            # per-arrival KV work. A still belongs to the previous graph.
++            if not self._flight.done() and not self._settle_event.query():
++                request.preview_binding(rows)
+             # Queue independent copies as soon as each source is ready. CPU
+             # packing of the following rows and shadow can overlap that DMA.
+             inputs, shadow = {}, None
+@@ -591,7 +595,7 @@
+                                     held, blocker = retiring, None
+                         if held is None and (after_settle or blocker in ("remaining", "finished", "live_mismatch")):
+                             snapshot = self.ledger.snapshot_rows(batch)
+-                            if (_ASYNC_TAIL and _SHADOW and after_settle
++                            if (_ASYNC_TAIL and _SHADOW and (after_settle or blocker == "remaining")
+                                     and blocker in ("remaining", "live_mismatch", "total_width", None)):
+                                 projected = self.ledger.projected_exit(batch, self._issued_keys)
+                     if after_settle and blocker is None and held is None:
+@@ -655,7 +659,12 @@
+                         and not self._settle_event.query()):
+                     try:
+                         future_rows = projected if projected is not None else (join.rows if join is not None else preview[2])
+-                        self.online.request.preview_binding(future_rows)
++                        # Keep the earlier provisional join even when the
++                        # pinned DMA is still pending. Actual bind rechecks the
++                        # entire replay key, epoch, sampling and slot order.
++                        if not (join is not None and _PRIVATE_RESET and
++                                getattr(self.online.request, "_row_preview", None) is not None):
++                            self.online.request.preview_binding(future_rows)
+                     except BaseException:
+                         self._drain()
+                         raise
+--- a/integration/overlay/wzc_online/worker_routes.py
++++ b/integration/overlay/wzc_online/worker_routes.py
+@@ -48,7 +48,7 @@
+     return {k: values[k] for k in kernel.inputs - EXTRA}
+
+
+-def _copy_history_prefix(dest, src, previous, complete, first, end):
++def _history_views(dest, src, previous, complete, first, end):
+     """One contiguous copy. Keep the zero suffix of the final dirty row.
+
+     The previous committed table, never a speculative host mirror, proves
+@@ -66,7 +66,13 @@
+             return
+         dest = dest.view(-1)[:count]
+         src = src.view(-1)[:count]
+-    dest.copy_(src, non_blocking=True)
++    return dest, src
++
++
++def _copy_history_prefix(dest, src, previous, complete, first, end):
++    pair = _history_views(dest, src, previous, complete, first, end)
++    if pair is not None:
++        pair[0].copy_(pair[1], non_blocking=True)
+
+
+ class TableUpload:
+@@ -105,6 +111,38 @@
+         self.arrays[name][first:end] = data
+         self.pending = True
+         dest.copy_(self.host[name][first:end], non_blocking=True)
++
++    def copy_lookup(self, plan, first, end):
++        """Map immutable C1A prefixes to physical slots without a padded tuple."""
++        name = "native_c1a_lookup"
++        width = plan.compact_stride
++        if (not GAPS or not width or len(plan.lookup_rows) != 8
++                or (self.stream is None and not self.stage_only)):
++            return self.copy(name, first, end, plan.lookup_data(first, end))
++        if first % width or not 0 <= first < end <= len(plan.lookup_rows) * width:
++            raise ValueError("Invalid slot-aligned lookup range")
++        self.check_stream()
++        mirror = self.arrays[name]
++        # History 20 uses the same page tuple in active order. Never use a
++        # previous slot number as an identity, even after a discarded preview.
++        cache = (self._history_cache or {}).get("native_history_20", {})
++        for pos in range(first, end, width):
++            pages = plan.lookup_rows[pos // width]
++            stop = min(pos + width, end)
++            n = min(stop - pos, len(pages))
++            if n:
++                entry = cache.get(id(pages))
++                if entry is not None and entry[0] is pages and len(entry[1]) >= n:
++                    mirror[pos:pos + n] = entry[1][:n]
++                elif pages[0] == 0 and pages.count(0) == len(pages):
++                    mirror[pos:pos + n].fill(0)
++                else:
++                    mirror[pos:pos + n] = np.fromiter(pages, dtype=mirror.dtype, count=n)
++            if pos + n < stop:
++                mirror[pos + n:stop].fill(0)
++        if not self.stage_only:
++            self.pending = True
++            self.values[name][first:end].copy_(self.host[name][first:end], non_blocking=True)
+
+     def copy_history(self, name, first, end, padded, complete, previous=()):
+         """Pack only live page IDs, still transferring the entire dirty rows.
+@@ -258,6 +296,8 @@
+     plan: object
+     done: object
+     nbytes: int
++    # Views only, never enqueue a write into the live capture before drain.
++    copies: tuple | None = None
+
+
+ class NativeRoutes:
+@@ -458,6 +498,28 @@
+                     and all(t.generation == self.generation and t.owners == issued
+                             and t.pages == readers for t in self.reads))
+
++    def _make_shadow(self, generation, records, planner, plan, done):
++        # Both mirrors have stable addresses. Move slice construction and
++        # prefix validation out of the post-drain, pre-vote critical section.
++        # A lost prediction owns no data lease and can simply be discarded.
++        early = GAPS and self.capacity == 8 and self.back.stage_only
++        size = 0
++        copies = []
++        for name, first, end in self._regions(plan):
++            src = self.back.values[name][first:end]
++            size += src.nbytes
++            if not early:
++                continue
++            dest = self.values[name][first:end]
++            if name.startswith("native_history_"):
++                pair = _history_views(dest, src, plan.previous_complete, plan.complete, first, end)
++                if pair is None:
++                    continue
++                dest, src = pair
++            copies.append((dest, src))
++        return Shadow(generation, records, planner, plan, done, size,
++                      tuple(copies) if early else None)
++
+     def preview_rows(self, rows, event):
+         """Stage a prospective exit on the CPU only. Never alter A or leases."""
+         if self.back is None or not self.back.stage_only or event is None or event.query():
+@@ -476,8 +538,7 @@
+         if not plan.republish or event.query():
+             return None
+         self._upload_plan(self.back, plan)
+-        size = sum(self.back.values[k][i:j].nbytes for k, i, j in self._regions(plan))
+-        return current, epoch, Shadow(self.generation, records, staged, plan, None, size)
++        return current, epoch, self._make_shadow(self.generation, records, staged, plan, None)
+
+     def accept_rows(self, prepared, rows):
+         """Retiring an active owner may invalidate just the old generation.
+@@ -496,7 +557,7 @@
+                            for q, rec in zip(rows, shadow.records, strict=True))):
+                 return False
+             self.shadow = Shadow(self.generation, shadow.records, shadow.planner,
+-                                 shadow.plan, None, shadow.nbytes)
++                                 shadow.plan, None, shadow.nbytes, shadow.copies)
+             return True
+
+     def release_spent(self, retiring, issued):
+@@ -672,7 +733,10 @@
+                 # The CPU mirror may contain a discarded speculative value.
+                 upload.arrays["native_direct_complete"][first:end] = plan.complete[first:end]
+         for first, end in plan.lookup_ranges:
+-            upload.copy("native_c1a_lookup", first, end, plan.lookup_data(first, end))
++            if isinstance(upload, TableUpload):
++                upload.copy_lookup(plan, first, end)
++            else:
++                upload.copy("native_c1a_lookup", first, end, plan.lookup_data(first, end))
+
+     @staticmethod
+     def _regions(plan):
+@@ -719,8 +783,7 @@
+             if back.stream is not None:
+                 done = torch.npu.Event()
+                 done.record(back.stream)
+-        total = sum(back.values[k][i:j].nbytes for k, i, j in self._regions(plan))
+-        self.shadow = Shadow(generation, tuple(records), planner, plan, done, total)
++        self.shadow = self._make_shadow(generation, tuple(records), planner, plan, done)
+         return self.shadow
+
+     def check_staged(self, rows):
+@@ -739,13 +802,19 @@
+             self.upload.stream.wait_event(shadow.done)
+         # Only these intervals are initialized. The normal upload fence owns
+         # both the source (host or device) and A through the last copy.
+-        for name, first, end in self._regions(shadow.plan):
+-            dest, src = self.values[name][first:end], self.back.values[name][first:end]
+-            if self.back.stage_only and name.startswith("native_history_"):
+-                _copy_history_prefix(dest, src, shadow.plan.previous_complete,
+-                                     shadow.plan.complete, first, end)
+-            else:
++        if shadow.copies is not None:
++            if not self.back.stage_only or shadow.done is not None:
++                raise RuntimeError("Staged native copy mode changed")
++            for dest, src in shadow.copies:
+                 dest.copy_(src, non_blocking=True)
++        else:
++            for name, first, end in self._regions(shadow.plan):
++                dest, src = self.values[name][first:end], self.back.values[name][first:end]
++                if self.back.stage_only and name.startswith("native_history_"):
++                    _copy_history_prefix(dest, src, shadow.plan.previous_complete,
++                                         shadow.plan.complete, first, end)
++                else:
++                    dest.copy_(src, non_blocking=True)
+         self.upload.pending = self.upload.stream is not None
+         self.planner = shadow.planner
+         self.shadow = None
+--- a/ports/pypto-lib/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py
++++ b/ports/pypto-lib/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel/dspark_kernel.py
+@@ -281,7 +281,19 @@
+             with rank_local_stage(self.group, "prepare DSpark submission"):
+                 frame = self._prepare(values)
+                 launch.check_frame(frame, self.config)
+-        launch.invoke(self.artifact, frame, self.config)
++        bucket = getattr(self, "k5_capture_bucket", None)
++        if bucket is None:
++            launch.invoke(self.artifact, frame, self.config)
++        else:
++            # A5 HBG uses the caller's outer Calendar key (#4012). Never reuse
++            # the empty-rank placement for a non-empty replay. Do not launch
++            # a training step over uninitialised KV or sample another graph.
++            rows = values["attention_count"]
++            if (type(rows) is not int or rows != values["local_moe_tokens"]
++                    or not 0 <= rows <= 48 or rows % 6 or bucket != 0x05080000 + rows
++                    or not torch.npu.is_current_stream_capturing()):
++                raise RuntimeError("K5/D8 Calendar capture geometry changed")
++            launch.invoke(self.artifact, frame, self.config, outer_calendar_hash=bucket)
+
+
+ class EagerDecode:
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/decode_metadata.py
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/decode_metadata.py
+@@ -53,6 +53,8 @@
+ PUBLISH_META_TILE = 8
+
+
++# A5 HBG: these integer GM arguments are read-only during this task.
++# Bypass scalar DCache for them only. Preserve all producer and DMA fences.
+ @pl.jit.inline(auto_scope=False)
+ def decode_prepare(
+     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
+@@ -120,12 +122,12 @@
+             if active:
+                 width = pl.cast(0, pl.INT32)
+                 published = pl.cast(0, pl.INT32)
+-                slot = pl.read(slot_ids, [request])
++                slot = pl.tensor.read(slot_ids, [request], cache=pl.CachePolicy.DCACHE_BYPASS)
+                 if request < submitted_requests and slot >= 0 and slot < DECODE_BATCH:
+                     header = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
+                     valid = pl.tile.read(header, [0, STATE_VALID])
+                     generation = pl.tile.read(header, [0, STATE_GENERATION])
+-                    expected = pl.read(generations, [request])
++                    expected = pl.tensor.read(generations, [request], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     anchor = pl.tile.read(header, [0, STATE_ANCHOR])
+                     limit = pl.tile.read(header, [0, STATE_LIMIT])
+                     if valid == 1 and generation == expected and anchor < limit:
+@@ -204,16 +206,16 @@
+             if mapped_request >= 0 and position >= 0:
+                 page = position // BLOCK_SIZE
+                 if table_pages > 0:
+-                    physical = pl.read(window_table, [request, page % table_pages])
++                    physical = pl.tensor.read(window_table, [request, page % table_pages], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     if physical >= 0:
+                         window_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT32)
+                 if page < c1a_pages:
+-                    physical = pl.read(c1a_table, [request, page])
++                    physical = pl.tensor.read(c1a_table, [request, page], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     if physical >= 0:
+                         c1a_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                 compressed = position // 2
+                 if (position + 1) % 2 == 0 and compressed // C2A_STORAGE_ROWS < c2a_pages:
+-                    physical = pl.read(c2a_table, [request, compressed // C2A_STORAGE_ROWS])
++                    physical = pl.tensor.read(c2a_table, [request, compressed // C2A_STORAGE_ROWS], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     if physical >= 0:
+                         c2a_slot = pl.cast(physical * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS, pl.INT64)
+             element_window_slots = pl.tile.create([1, 8], pl.INT32)
+@@ -233,7 +235,7 @@
+                 positions = pl.add(columns, pl.cast(prefix, pl.INT32))
+                 for page in pl.range(prefix // BLOCK_SIZE, position // BLOCK_SIZE + 1):
+                     if table_pages > 0:
+-                        physical = pl.read(window_table, [request, page % table_pages])
++                        physical = pl.tensor.read(window_table, [request, page % table_pages], cache=pl.CachePolicy.DCACHE_BYPASS)
+                         if physical >= 0:
+                             lower = pl.cmp(positions, pl.cast(page * BLOCK_SIZE, pl.INT32), cmp_type=5)
+                             upper = pl.cmp(positions, pl.cast((page + 1) * BLOCK_SIZE, pl.INT32), cmp_type=2)
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/dspark_drafter.py
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/dspark_drafter.py
+@@ -526,6 +526,8 @@
+     return projected
+
+
++# A5 HBG: these integer GM arguments are read-only during this task.
++# Bypass scalar DCache for them only. Preserve all producer and DMA fences.
+ @pl.jit.inline(auto_scope=False)
+ def dspark_metadata(
+     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
+@@ -639,7 +641,7 @@
+                                 if mk_owner == core:
+                                     mk_write_slot = pl.cast(mk_slot + 1, pl.INT32)
+                                 if mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
+-                                    mk_anchor = pl.read(state_tokens, [mk_slot, 0])
++                                    mk_anchor = pl.tensor.read(state_tokens, [mk_slot, 0], cache=pl.CachePolicy.DCACHE_BYPASS)
+                                     mk_position = mk_pos
+                 if kind == 0:
+                     owner_element = pl.tile.create([1, 8], pl.INT32)
+@@ -666,19 +668,19 @@
+             draft_start = pl.cast(0, pl.INT32)
+             anchor_token = pl.cast(0, pl.INT64)
+             if request < batch:
+-                request_slot = pl.read(slot_ids, [request])
++                request_slot = pl.tensor.read(slot_ids, [request], cache=pl.CachePolicy.DCACHE_BYPASS)
+                 if request < submitted_requests and request_slot >= 0 and request_slot < DECODE_BATCH:
+                     state = pl.load(state_meta, [request_slot, 0], [1, 16])
+                     valid_slot = pl.read(state, [0, STATE_VALID]) == 1
+                     generation = pl.read(state, [0, STATE_GENERATION])
+-                    if valid_slot and generation == pl.read(generations, [request]):
++                    if valid_slot and generation == pl.tensor.read(generations, [request], cache=pl.CachePolicy.DCACHE_BYPASS):
+                         pos = pl.read(state, [0, STATE_ANCHOR])
+                         limit = pl.read(state, [0, STATE_LIMIT])
+                         if pos > 0 and pos + DSPARK_QUERY_WIDTH < limit and pos + DSPARK_QUERY_WIDTH <= rope_rows:
+                             first = pos
+                             draft_start = pl.read(state, [0, STATE_DRAFT_WRITE_START])
+                             if layer == 0:
+-                                anchor_token = pl.read(state_tokens, [request_slot, 0])
++                                anchor_token = pl.tensor.read(state_tokens, [request_slot, 0], cache=pl.CachePolicy.DCACHE_BYPASS)
+             buffer = pl.tile.full([1, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32, value=-1)
+             buffer = pl.tile.move(buffer, target_memory=pl.Mem.Vec)
+             indices = pl.reshape(buffer, [DSPARK_SWA_INDEX_WIDTH])
+@@ -690,7 +692,7 @@
+                 pages = pl.create_tile([1, 8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+                 for offset in pl.range(page_count):
+                     page = (first_page + offset) % table_blocks
+-                    physical = pl.read(block_tables, [layer, request, page])
++                    physical = pl.tensor.read(block_tables, [layer, request, page], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     pl.tile.write(pages, [0, offset], physical)
+                 page_table = pl.reshape(pages, [8])
+                 prefix_u = pl.cast(prefix, pl.UINT32)
+@@ -723,7 +725,7 @@
+                 slot = pl.cast(-1, pl.INT32)
+                 if first > 0 and position < rope_rows and table_blocks > 0:
+                     page = position // BLOCK_SIZE % table_blocks
+-                    physical = pl.read(block_tables, [layer, request, page])
++                    physical = pl.tensor.read(block_tables, [layer, request, page], cache=pl.CachePolicy.DCACHE_BYPASS)
+                     if physical >= 0:
+                         slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT32)
+                 slot_tile = pl.tile.create([1, 8], pl.INT32)
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/kernels/megamoe.cpp
+@@ -2246,13 +2246,34 @@
+         notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, reduce_stage_idx);
+     };
+
++#if defined(MEGA_MHC_FFN)
++    // The low-latency sentinel means all routes to the same EP peer have
++    // exactly the same readiness threshold. Cache a *miss* for this probe
++    // pass only. A new call from the outer watchdog always observes GM again.
++    // Never infer completion from another peer, token epoch or launch.
++    uint32_t blocked_this_pass = 0;
++#endif
+     const auto is_route_ready = [&](uint32_t dst_metadata) __aicore__ {
+         const uint32_t dst_rank_idx = dst_metadata >> 24, dst_m_block_idx = dst_metadata & 0x00ffffffu;
+         auto& ready_prefix = state.combine_ready_prefix[dst_rank_idx];
++#if defined(MEGA_MHC_FFN)
++        if constexpr (kLowLatency && kPreloadStages > 0) {
++            if (dst_m_block_idx == 0x00ffffffu && (blocked_this_pass & (1u << dst_rank_idx))) {
++                state.blocking_rank_idx = dst_rank_idx;
++                return false;
++            }
++        }
++#endif
+         if (dst_m_block_idx >= ready_prefix)
+             ready_prefix = asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, dst_rank_idx));
+         if (dst_m_block_idx < ready_prefix)
+             return true;
++#if defined(MEGA_MHC_FFN)
++        if constexpr (kLowLatency && kPreloadStages > 0) {
++            if (dst_m_block_idx == 0x00ffffffu)
++                blocked_this_pass |= 1u << dst_rank_idx;
++        }
++#endif
+         state.blocking_rank_idx = dst_rank_idx;
+         return false;
+     };
+@@ -2293,9 +2314,16 @@
+                     slot.pending = valid;
+                     state.token_idx += vectors;
+                 }
++#if defined(MEGA_MHC_FFN)
++                // Visit only unfinished inputs in ascending public FP32 order.
++                // An unsuccessful bit stays in slot.pending for the next pass.
++                for (uint32_t todo = slot.pending; todo; todo &= todo - 1u) {
++                    const uint32_t bit = asc_ffz(~static_cast<uint64_t>(todo));
++#else
+                 for (uint32_t bit = 0; slot.pending and bit < kNumInputs; ++ bit) {
+                     if (!(slot.pending & (1u << bit)))
+                         continue;
++#endif
+                     const bool is_shared_bit = kHasSharedExperts and bit == 0;
+                     const uint32_t topk_slot = is_shared_bit ? ConfigT::num_topk : (bit - uint32_t{kHasSharedExperts});
+                     if (is_shared_bit ? state.shared_output_ready : is_route_ready(slot.meta[topk_slot])) {
+@@ -4072,6 +4100,7 @@
+ #if defined(MEGA_MHC_FFN)
+     if (read_pypto_num_ranks(args, kPeerTableArg) != kFfnPeers || dimension(args, kFirstWeightArg, 0) != kFfnLocal)
+         trap();
++    static_assert(kFfnPeers == 8, "K5 FFN peer poll mask requires EP8");
+     constexpr uint32_t num_ranks = kFfnPeers;
+     constexpr int64_t local_experts_raw = kFfnLocal;
+     constexpr int64_t max_tokens_raw = kFfnRows;
+--- a/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/rope_tables.py
++++ b/ports/pypto-lib/models/deepseek_v4_1_flash_pd6/rope_tables.py
+@@ -137,6 +137,8 @@
+                 rope_sin[token : token + 1, :] = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
+     return rope_ready
+
++# A5 HBG: these integer GM arguments are read-only during this task.
++# Bypass scalar DCache for them only. Preserve all producer and DMA fences.
+ @pl.jit.inline
+ def pd6_packed_rows(
+     base: pl.Tensor, compressed: pl.Tensor, position_ids: pl.Tensor,
+@@ -148,7 +150,7 @@
+     with pl.spmd(worker_limit, name_hint="pd6_packed_rows") as rope_ready:
+         worker = pl.tile.get_block_idx()
+         for token in pl.range(worker, num_tokens, worker_limit):
+-            position = pl.cast(pl.read(position_ids, [token]), pl.INDEX)
++            position = pl.cast(pl.tensor.read(position_ids, [token], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+             if position >= 0:
+                 bcos[token : token + 1, :] = base[position : position + 1, : ROPE_DIM // 2]
+                 bsin[token : token + 1, :] = base[position : position + 1, ROPE_DIM // 2 :]
