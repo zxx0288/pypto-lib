@@ -209,8 +209,12 @@ class NativeRoutes:
         table_rows = len(values["target_c1a_table"])
         if table_rows < capacity or private_pages < capacity * span:
             raise ValueError("Insufficient graph capacity")
-        if device.type == "npu" and (table_rows != 10 or capacity not in (5, 8)):
-            raise ValueError("Wrong K5 rank geometry")
+        if device.type == "npu":
+            from ..config import validate_slots
+
+            validate_slots(capacity)
+            if table_rows != 10:
+                raise ValueError("Wrong K5 rank geometry")
         for family in ("target_c1a_table", "target_c2a_table"):
             t = values[family]
             if (

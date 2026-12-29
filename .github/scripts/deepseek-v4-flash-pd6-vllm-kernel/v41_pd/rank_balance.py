@@ -6,10 +6,132 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""D routing only. Caller holds SharedProxyScheduler._lock across choice + charge."""
+"""P workload estimation and D routing. Caller locks D choice and charge together."""
 
 from dataclasses import dataclass, field
 from time import monotonic
+from array import array
+from collections import deque
+from statistics import median
+import hashlib
+import json
+
+
+@dataclass(frozen=True)
+class PromptWork:
+    tokens: int
+    units: int
+    family: str
+
+
+class WorkMeter:
+    """Local estimates only. One event-loop worker owns the bounded history."""
+
+    def __init__(self):
+        self.ratios = {}
+
+    def measure(self, data):
+        prompt = data.get("prompt")
+        if isinstance(prompt, list):  # validated flat token IDs
+            return PromptWork(len(prompt), 0, "ids")
+        if isinstance(prompt, str):
+            family = "text" if prompt.isascii() else "text-unicode"
+            units = len(prompt.encode(errors="replace"))
+        else:
+            family = "chat"
+            units = 0
+            messages = data.get("messages")
+            for msg in messages if isinstance(messages, list) else ():
+                if not isinstance(msg, dict):
+                    continue
+                units += 4  # turn framing; native lengths calibrate the ratio
+                content = msg.get("content")
+                if isinstance(content, str):
+                    if not content.isascii():
+                        family = "chat-unicode"
+                    units += len(content.encode(errors="replace"))
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            if not part["text"].isascii():
+                                family = "chat-unicode"
+                            units += len(part["text"].encode(errors="replace"))
+        units = max(units, 1)
+        ratios = self.ratios.get(family)
+        rate = median(ratios) if ratios else 0.25
+        return PromptWork(max(1, round(rate * units)), units, family)
+
+    def observe(self, work, response, params):
+        if not work.units:
+            return
+        # Only after validate_handoff + identity checks. The native ring can
+        # differ from the prompt by one token. Never infer a cache hit.
+        valid = params["private_circle_layout"]["valid_length"]
+        usage = response.get("usage")
+        n = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if type(n) is not int or n not in (valid, valid + 1):
+            n = valid
+        if work.family not in self.ratios:
+            self.ratios[work.family] = deque(maxlen=32)
+        self.ratios[work.family].append(min(1.0, n / work.units))
+
+
+def prefix_hints(data):
+    """Bounded placement sketches only. No role in block or request identity."""
+    model, salt = data.get("model", ""), data.get("cache_salt", "")
+    if not isinstance(model, str) or not isinstance(salt, str) or len(model) + len(salt) > 1024:
+        return ()
+    digest = hashlib.blake2b(json.dumps([model, salt]).encode(), digest_size=16)
+    keys = deque(maxlen=8)
+
+    def segment(value, start=0, end=None, ids=False, exact=False):
+        end = len(value) if end is None else end
+        digest.update((end - start).to_bytes(8, "big"))
+        if exact or end - start <= 1024:
+            piece = value[start:end]
+        else:
+            piece = value[start : start + 512] + value[end - 512 : end]
+        digest.update(array("I", piece).tobytes() if ids else piece.encode(errors="replace"))
+
+    prompt = data.get("prompt")
+    if isinstance(prompt, (list, str)):
+        ids = isinstance(prompt, list)
+        digest.update(b"tokens" if ids else b"text")
+        stop = len(prompt) - 2 if ids else len(prompt)
+        start, end = 0, 128 if ids else 512
+        while end <= stop:
+            try:
+                segment(prompt, start, end, ids, exact=end <= 8192)
+            except (ValueError, OverflowError, TypeError):
+                return ()
+            keys.append(digest.digest())
+            start, end = end, end * 4
+    elif isinstance(data.get("messages"), list):
+        digest.update(b"chat")
+        remaining = 65536
+        for msg in data["messages"]:
+            if not isinstance(msg, dict) or msg.get("role") not in ("user", "system", "assistant"):
+                break
+            content = msg.get("content")
+            digest.update(msg["role"].encode())
+            if isinstance(content, str):
+                segment(content, exact=len(content) <= remaining)
+                remaining -= len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if (
+                        not isinstance(part, dict)
+                        or part.get("type") != "text"
+                        or not isinstance(part.get("text"), str)
+                    ):
+                        return ()
+                    segment(part["text"], exact=len(part["text"]) <= remaining)
+                    remaining -= len(part["text"])
+            else:
+                break
+            if msg["role"] == "user" and content:
+                keys.append(digest.digest())
+    return tuple(keys)
 
 
 @dataclass
@@ -24,8 +146,8 @@ class Pressure:
 
 
 class RankBalance:
-    def __init__(self, slots: int, soft_pages: int):
-        if slots <= 0 or soft_pages <= 0:
+    def __init__(self, slots: int, soft_pages: int | None):
+        if slots <= 0 or (soft_pages is not None and soft_pages <= 0):
             raise ValueError("invalid D geometry")
         self.slots = slots
         self.soft_pages = soft_pages
@@ -37,6 +159,16 @@ class RankBalance:
         if type(pages) is not int or pages < 1:
             raise ValueError("expected positive D page count")
         now = monotonic()
+        limit = self.soft_pages
+        if limit is None:
+            # Typical pages for one full batch, including this request.
+            # Demand only: the consumer alone knows physical free blocks.
+            total, count = pages, 1
+            for key, entry in pool.servers.items():
+                if key not in pool.tainted:
+                    total += entry.pressure.pages
+                    count += entry.pressure.count
+            limit = (total * self.slots + count - 1) // count
         best = None
         low = None
         for key, entry in pool.servers.items():
@@ -45,7 +177,7 @@ class RankBalance:
             p = entry.pressure
             n = p.count
             low = n if low is None else min(low, n)
-            over = p.pages + pages > self.soft_pages
+            over = p.pages + pages > limit
             # Prefer still-open ranks. Once full, a soft page warning may
             # trade at most ONE queue position for a less crowded page pool.
             loss = int(over and n >= self.slots)

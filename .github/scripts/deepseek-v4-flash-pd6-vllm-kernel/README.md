@@ -61,7 +61,7 @@ and opt-in K5 support ([#516](https://github.com/hw-native-sys/pypto-serving/pul
 and supply `DSPARK_V41_DECODE` and its trusted `DSPARK_V41_SHA256` to the launcher.
 
 ```bash
-export PYPTO_VLLM_DECODE_SLOTS=5  # Or 8. Match --max-num-seqs on every D rank.
+export PYPTO_VLLM_DECODE_SLOTS=5  # 1 through 8. Match --max-num-seqs on every D rank.
 source "$adapter/adapter.sh" decode
 printf '%s\n' "${V41_ADAPTER_ARGS[@]}"
 ```
@@ -70,12 +70,39 @@ The script resolves Lib from its own path and rejects a conflicting
 `PYPTO_LIB_ROOT`. It selects `v41_pd.decode.worker.OnlineWorker` together
 with `v41_pd.decode.prefix_scheduler.PrefixScheduler`. Use asynchronous
 scheduling and prefix caching. Set the per-rank token budget to at least
-six times the active slots (30 for D5, 48 for D8). Both profiles require
+six times the active slots (30 for D5, 48 for D8). All active widths require
 the ten-slot K5 graph. The worker slices Serving's larger host allocation
 to match the graph ABI. Check KV capacity separately for the intended
 context length. The K3 graph in PD6.md is not an online worker profile. Use the MultiConnector KV
 consumer. The external launcher is incompatible with empty decode polls.
-The scheduler requires confirmed receipt before prefix reuse.
+The scheduler requires confirmed receipt before prefix reuse. D5 and D8
+are the reference configurations. Check intermediate widths on the
+target device before deployment.
+
+#### Optional decode receive window
+
+Keep the original scheduler by default. To overlap an extra remote KV
+import with active decode, apply the [receive-only hook](patches/vllm-decode-receive-window.patch)
+to the pinned **decode** vLLM checkout before starting the service.
+
+```bash
+patch_file="$PWD/$adapter/patches/vllm-decode-receive-window.patch"
+git -C "$VLLM_ROOT" -c core.autocrlf=false apply --check "$patch_file"
+git -C "$VLLM_ROOT" -c core.autocrlf=false apply "$patch_file"
+export PD_RECEIVE_WINDOW=1
+```
+
+Use the same flag on all D processes. The decode manifest pins the
+patched scheduler separately. If the legacy flag `PD_D5_RECEIVE_WINDOW`
+is present it must agree. To revert, reverse the patch and unset both
+flags before restarting. Keep prefill on the original scheduler.
+
+Only FCFS consumers without LoRA or encoder inputs can stage a standby
+request. Full compute batches may receive one extra transfer. The extra
+margin is based on prompt pages and pool capacity, on top of native and
+generation reservations. Repeated allocation failure backs off until
+capacity returns or the queue head changes. A new opening bypasses the
+standby delay. No extra graph row is scheduled.
 
 The Python prompt snapshot path is the default. To use the optional C
 extension, install it with matching Python headers and a C compiler, then
@@ -103,10 +130,14 @@ from 0 through 1 and a positive `max_tokens` or `max_completion_tokens`.
 AgentX replay enables `AX_D_PREFIX_TIE=1` for equally loaded decoders.
 Leave it unset for 128K. Routing hints never authorize KV reuse.
 
-By default the proxy uses the existing load score. To enable optional
+The proxy scores token IDs by length and estimates text and chat tokens
+from decoded content. It calibrates each category using recent validated
+producer lengths. Long prefix sketches are routing hints only. To enable optional
 decoder pressure balancing, set `AX_D_BALANCE=1`, set
-`PYPTO_VLLM_DECODE_SLOTS` to the same value as on D, and specify a
-positive `AX_D_SOFT_PAGES` budget per rank in 128-token pages. This counts
+`PYPTO_VLLM_DECODE_SLOTS` to the same value as on D, and leave
+`AX_D_SOFT_PAGES=auto` (default) to scale the mean outstanding prompt
+pages by the slot count. A positive integer sets a fixed per-rank
+budget in 128-token pages. This counts
 exported pages of outstanding requests, not physical free memory. A soft
 limit affects routing only. Completion and retries release reservations
 by ID. The proxy's `--timeout-keep-alive` defaults to 310 seconds.

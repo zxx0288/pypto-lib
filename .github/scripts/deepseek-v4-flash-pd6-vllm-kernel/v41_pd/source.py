@@ -85,6 +85,12 @@ def verify(decode):
     selector = "patch/platform/patch_use_v2_model_runner.py"
     if sha(plugin / selector) != expected["python_files"][selector]:
         raise RuntimeError("Ascend runner selector differs")
+    if decode:
+        from .config import receive_window_enabled
+
+        if receive_window_enabled():
+            name = "v1/core/sched/scheduler.py"
+            expected["core"][name] = expected["prefix_pins"]["VLLM"][name] = expected["receive_window_scheduler"]
     for name in CORE:
         if sha(vllm / name) != expected["core"][name]:
             raise RuntimeError(f"Unexpected vLLM source: {name}")

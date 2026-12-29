@@ -233,8 +233,8 @@ def test_epilogue_primes_all_native_shapes(monkeypatch):
     assert entries == list(range(5, 81, 5))
 
 
-@pytest.mark.parametrize("decode", [False, True])
-def test_image_manifest_enforces_role(monkeypatch, decode):
+@pytest.mark.parametrize("decode,window", [(False, False), (False, True), (True, False), (True, True)])
+def test_image_manifest_enforces_role(monkeypatch, decode, window):
     import hashlib
 
     role = "decode" if decode else "prefill"
@@ -258,6 +258,12 @@ def test_image_manifest_enforces_role(monkeypatch, decode):
     monkeypatch.setattr(source, "sha", lambda p: hashes[p])
     original = Path.resolve
     monkeypatch.setattr(Path, "resolve", lambda p, strict=False: original(p))
+    monkeypatch.delenv("PD_D5_RECEIVE_WINDOW", raising=False)
+    monkeypatch.setenv("PD_RECEIVE_WINDOW", str(int(window)))
+    if decode and window:
+        with pytest.raises(RuntimeError, match="scheduler.py"):
+            source.verify(decode)
+        hashes[core / "v1/core/sched/scheduler.py"] = data["receive_window_scheduler"]
     assert source.verify(decode)["binding"] == data["binding"]
     hashes[plugin / source.REPLAY_PATH] = "wrong"
     with pytest.raises(RuntimeError, match="Unexpected Ascend source"):

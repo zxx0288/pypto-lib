@@ -16,7 +16,6 @@ import argparse
 import asyncio
 import base64
 import functools
-import hashlib
 import heapq
 import ipaddress
 import json
@@ -27,7 +26,6 @@ import tempfile
 import threading
 import time
 import uuid
-from array import array
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -38,7 +36,7 @@ from typing import Any, cast
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from v41_pd.rank_balance import Pressure, RankBalance
+from v41_pd.rank_balance import Pressure, PromptWork, RankBalance, WorkMeter, prefix_hints
 from v41_pd.config import CAPACITY, VOCAB, sampling_error
 from v41_pd.handoff import request_tag, validate_handoff
 
@@ -55,64 +53,11 @@ _HINT_SECONDS = 240
 _HINT_LIMIT = 512
 
 
+_meter = WorkMeter()
+
+
 def _d_hints(data):
-    if not _HINT_ENABLED or not isinstance(data, dict):
-        return ()
-    model, salt = data.get("model", ""), data.get("cache_salt", "")
-    if not isinstance(model, str) or not isinstance(salt, str) or len(model) + len(salt) > 1024:
-        return ()
-    digest = hashlib.blake2b(digest_size=16)
-    digest.update(json.dumps([model, salt]).encode())
-    keys = []
-    prompt = data.get("prompt")
-    if isinstance(prompt, list):
-        # Bound work even for 1M tokens. Nested prompts and invalid IDs use
-        # the original policy. Native vLLM checks the full chained hashes.
-        digest.update(b"tokens")
-        start = 0
-        for end in (128, 512, 2048, 8192):
-            if end > len(prompt) - 2:
-                break
-            try:
-                digest.update(array("I", prompt[start:end]).tobytes())
-            except (ValueError, OverflowError, TypeError):
-                return ()
-            keys.append(digest.digest())
-            start = end
-    elif isinstance(prompt, str):
-        digest.update(b"text")
-        start = 0
-        for end in (512, 2048, 8192):
-            if end > len(prompt):
-                break
-            digest.update(prompt[start:end].encode(errors="replace"))
-            keys.append(digest.digest())
-            start = end
-    elif isinstance(data.get("messages"), list):
-        digest.update(b"chat")
-        # Hash complete turns only. Drop oversized or ambiguous hints rather
-        # than conflating histories with the same first chunk of text.
-        remaining = 65536
-        for msg in data["messages"][:6]:
-            if not isinstance(msg, dict) or msg.get("role") not in ("user", "system", "assistant"):
-                break
-            text = msg.get("content")
-            if isinstance(text, list):
-                if len(text) > 256 or not all(
-                    isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
-                    for p in text
-                ):
-                    return ()
-                if sum(len(p["text"]) for p in text) > remaining:
-                    return ()
-                text = "".join(p["text"] for p in text)
-            if not isinstance(text, str) or len(text) > remaining:
-                return ()
-            remaining -= len(text)
-            digest.update(json.dumps([msg["role"], text], ensure_ascii=True).encode())
-            if msg["role"] == "user" and text:
-                keys.append(digest.digest())
-    return tuple(keys)
+    return prefix_hints(data) if _HINT_ENABLED and isinstance(data, dict) else ()
 
 
 def _remember_d(entry, hints, now):
@@ -236,8 +181,7 @@ def next_req_id() -> str:
 
 
 def calculate_prefill_score(request_length: int) -> float:
-    length_score = request_length / 4.0
-    return length_score * 0.0345 + 120.0745
+    return request_length * 0.0345 + 120.0745
 
 
 def calculate_decode_score(request_length: int) -> float:
@@ -286,7 +230,8 @@ class SharedProxyScheduler:
         self._ordinal = 0
         self.d_balance = None
         if _BALANCE == "1":
-            self.d_balance = RankBalance(CAPACITY, int(os.environ["AX_D_SOFT_PAGES"]))
+            pages = os.getenv("AX_D_SOFT_PAGES", "auto")
+            self.d_balance = RankBalance(CAPACITY, None if pages == "auto" else int(pages))
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -1044,14 +989,14 @@ def _handoff_warning(exc, params, prompt):
 async def assign_instances(
     api: str,
     req_data: Any,
-    request_length: int,
+    work: PromptWork,
     *,
     is_initial_request: bool,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
-    prefiller_score = calculate_prefill_score(request_length)
-    decoder_score = calculate_decode_score(request_length)
+    prefiller_score = calculate_prefill_score(work.tokens)
+    decoder_score = calculate_decode_score(work.tokens)
     request_id = next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
     previous = req_data.pop("kv_transfer_params", None)
@@ -1091,6 +1036,8 @@ async def assign_instances(
         except (ValueError, TypeError, AttributeError) as exc:
             _handoff_warning(exc, params, prompt)
             raise _UpstreamFailure("Missing or invalid prefill handoff") from exc
+        if is_initial_request:
+            _meter.observe(work, response_json, params)
         req_data["kv_transfer_params"] = params
         hints = _d_hints(req_data) if is_initial_request else ()
         # Only charge pages after validating the producer's export. The reservation
@@ -1140,7 +1087,7 @@ async def assign_instances(
 async def reassign_instances(
     api: str,
     req_data: Any,
-    request_length: int,
+    work: PromptWork,
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
@@ -1153,7 +1100,7 @@ async def reassign_instances(
     previous_instance.prefill_released = True
     await runtime.schedule("release_decoder", previous_instance.decoder_key, previous_instance.decoder_score)
     previous_instance.decoder_released = True
-    return await assign_instances(api, req_data, request_length, is_initial_request=False)
+    return await assign_instances(api, req_data, work, is_initial_request=False)
 
 
 def validate_single_request(body):
@@ -1288,9 +1235,9 @@ def _empty_recompute(result, choice):
 class _DecodeBody:
     """Own both the pre-read upstream and the scheduler reservation until close."""
 
-    def __init__(self, runtime, info, api, data, size):
+    def __init__(self, runtime, info, api, data, work):
         self.runtime, self.info = runtime, info
-        self.api, self.data, self.size = api, data, size
+        self.api, self.data, self.work = api, data, work
         self.streaming = bool(data.get("stream", False))
         self.source = None
         self.frames = self._generate()
@@ -1417,7 +1364,7 @@ class _DecodeBody:
                         self.info = await reassign_instances(
                             self.api,
                             self.data,
-                            self.size,
+                            self.work,
                             info,
                             previous_prefiller_kv_released=info.prefill_released,
                         )
@@ -1485,11 +1432,11 @@ async def handle_completions_impl(api: str, request: Request):
     data = req_data.copy()
     if "top_p" in data:
         data["top_p"] = max(data["top_p"], 2**-32)
-    size = len(await request.body())
+    work = _meter.measure(data)
     body = None
     try:
-        info = await assign_instances(api, data, size, is_initial_request=True)
-        body = _DecodeBody(get_runtime(), info, api, data, size)
+        info = await assign_instances(api, data, work, is_initial_request=True)
+        body = _DecodeBody(get_runtime(), info, api, data, work)
         await body.prepare()
         media_type = "text/event-stream" if body.streaming else "application/json"
         response = _ProxyResponse(body, media_type=media_type)

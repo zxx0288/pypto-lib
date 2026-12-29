@@ -34,11 +34,11 @@ case "${1:-}" in
             return 2
         fi
         case "${PYPTO_VLLM_DECODE_SLOTS-5}" in
-            5|8) export PYPTO_VLLM_DECODE_SLOTS="${PYPTO_VLLM_DECODE_SLOTS-5}" ;;
-            *) echo "Expected 5 or 8 active decode slots" >&2; return 2 ;;
+            [1-8]) export PYPTO_VLLM_DECODE_SLOTS="${PYPTO_VLLM_DECODE_SLOTS-5}" ;;
+            *) echo "Expected 1 through 8 active decode slots" >&2; return 2 ;;
         esac
         export PYPTO_VLLM_DECODE_MANIFEST="$_v41_dir/decode.manifest.json"
-        export PYPTO_VLLM_DECODE_SHA256=b108ae54bef643bf6d17c40cdbabe2aa3773037c163d574b05aa3d365f9033ea
+        export PYPTO_VLLM_DECODE_SHA256=a1fa2f9bde30daf7f53b899bf74ae345e65a4778a57f8f04c7fa9a698c632ce6
         export PYTHONPATH="$PD_DECODER:$PD_MODEL:$PYPTO_LIB_ROOT${PYTHONPATH:+:$PYTHONPATH}"
         export PYPTO_V41_DSPARK_K=5 PYPTO_V41_DECODE_BATCH=10
         export DSPARK_V41_MODE=capture DSPARK_V41_REQUANTIZE=1

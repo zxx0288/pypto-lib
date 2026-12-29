@@ -73,14 +73,14 @@ def test_conflicting_decode_configuration_is_rejected(tmp_path, key):
     assert "conflict" in result.stderr.lower()
 
 
-@pytest.mark.parametrize("slots", ["5", "8", "0", "16", ""])
+@pytest.mark.parametrize("slots", ["1", "4", "5", "6", "8", "0", "9", "16", ""])
 def test_active_capacity(tmp_path, slots):
     result = run_shell(
         tmp_path,
         'source "$1" decode && echo "$PYPTO_VLLM_DECODE_SLOTS/$PYPTO_V41_DECODE_BATCH"',
         PYPTO_VLLM_DECODE_SLOTS=slots,
     )
-    if slots in ("5", "8"):
+    if slots in ("1", "4", "5", "6", "8"):
         assert result.returncode == 0 and result.stdout.strip() == slots + "/10"
     else:
         assert result.returncode == 2

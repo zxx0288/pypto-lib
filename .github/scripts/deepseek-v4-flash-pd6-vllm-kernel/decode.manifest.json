@@ -54,6 +54,7 @@
   "python_files": {
     "patch/platform/patch_use_v2_model_runner.py": "5ed5e80deea387d989a7b291b84166368a156d6e2c4928949fb2bb5243672c55"
   },
+  "receive_window_scheduler": "7fe370fa7b95c6dc2650b511b446b6253c592301bddcbb32c9b3433aa08ebcbd",
   "reference_commit": "54b01c871cdb53b10938a7836f60901feeea42cf",
   "vllm": "0.27.1+empty"
 }

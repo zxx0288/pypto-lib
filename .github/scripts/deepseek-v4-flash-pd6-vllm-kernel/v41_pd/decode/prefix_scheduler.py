@@ -17,6 +17,7 @@ from hashlib import sha256
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request
 
+from ..config import receive_window_enabled
 from .admission_guard import install_request_check
 from .packed_prefix import FIELD, PageVersions, describe
 from .prefix_policy import ReceivedPrefix
@@ -27,6 +28,14 @@ class PrefixScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.received = ReceivedPrefix(self)
+        if receive_window_enabled():
+            from .decode_budget import install
+            from .receive_window import ReceiveWindow
+
+            if not hasattr(AsyncScheduler, "_pd_receive_window"):
+                raise RuntimeError("Missing D receive-only scheduler patch")
+            self._pd_receive_window = ReceiveWindow(self)
+            install(self, self.received)
         self._versions = PageVersions() if os.environ.get("PD_REUSE_PACKED", "1") == "1" else None
         install_request_check(Request)
         self._failures = ()
