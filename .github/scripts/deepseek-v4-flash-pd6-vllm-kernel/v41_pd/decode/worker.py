@@ -20,12 +20,13 @@ import torch
 import torch.distributed as dist
 from vllm.v1.outputs import AsyncModelRunnerOutput
 
+from ..experiments import report, settings
 from ..base_worker import BaseWorker, audit, tag
 from .protocol import WIDTH, Ledger, merge_output, verify_receipt
 
-_EMPTY_POLL = os.getenv("PD_EMPTY_POLL") == "1"
-_ASYNC_TAIL = os.getenv("PD_ASYNC_TAIL") == "1"
-_WINDOW_TIMES = os.getenv("PD_WINDOW_TIMES") == "1"
+_EMPTY_POLL = settings("decode")["PD_EMPTY_POLL"]
+_ASYNC_TAIL = settings("decode")["PD_ASYNC_TAIL"]
+_WINDOW_TIMES = settings("decode")["PD_WINDOW_TIMES"]
 
 log = logging.getLogger("v41_pd.decode")
 
@@ -118,6 +119,8 @@ class OnlineWorker(BaseWorker):
                 prepare(self.device)
                 _window_lut(self.device)
         torch.npu.synchronize()
+        report("decode", phase="graph_loaded", rank=self.online.rank,
+               graph_manifest_sha256=os.environ["DSPARK_V41_SHA256"])
         used = max(0, before - torch.npu.mem_get_info()[0])
         from dspark_kernel import dspark_ring_heap, rank_local_stage
 

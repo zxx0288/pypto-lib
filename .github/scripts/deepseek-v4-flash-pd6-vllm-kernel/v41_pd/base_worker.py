@@ -16,6 +16,7 @@ import torch
 from vllm_ascend.worker.worker import NPUWorker
 
 from .config import check_config
+from .experiments import report
 from .handoff import request_tag
 from .source import verify, worker_identity
 
@@ -36,7 +37,11 @@ class BaseWorker(NPUWorker):
         from vllm_ascend.ascend_config import get_ascend_config
 
         check_config(self.vllm_config, self.decode, get_ascend_config())
-        verify(self.decode)
+        identity = verify(self.decode)
+        report("decode" if self.decode else "prefill", phase="worker",
+               rank=self.vllm_config.parallel_config.data_parallel_rank,
+               manifest_sha256=identity["tree_sha256"], vllm=identity["vllm"],
+               ascend=identity["ascend"], scheduler_sha256=identity["scheduler_sha256"])
         ret = super().init_device()
         identity = worker_identity(NPUWorker, type(self.model_runner), self.decode)
         audit(

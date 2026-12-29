@@ -36,7 +36,8 @@ from typing import Any, cast
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from v41_pd.rank_balance import Pressure, PromptWork, RankBalance, WorkMeter, prefix_hints
+from v41_pd.experiments import report, settings
+from v41_pd.rank_balance import Pressure, PromptWork, RankBalance, WorkMeter, legacy_hints, prefix_hints
 from v41_pd.config import CAPACITY, VOCAB, sampling_error
 from v41_pd.handoff import request_tag, validate_handoff
 
@@ -45,10 +46,9 @@ logger = logging.getLogger(__name__)
 
 # Hints only break ties between equally loaded replicas. The scheduler owns KV validity.
 
-_BALANCE = os.getenv("AX_D_BALANCE", "0")
-if _BALANCE not in ("0", "1"):
-    raise ValueError("AX_D_BALANCE must be 0 or 1")
-_HINT_ENABLED = os.getenv("AX_D_PREFIX_TIE", "0") == "1"
+_OPTIONS = settings("proxy")
+_BALANCE = "1" if _OPTIONS["AX_D_BALANCE"] else "0"
+_HINT_ENABLED = _OPTIONS["AX_D_PREFIX_TIE"]
 _HINT_SECONDS = 240
 _HINT_LIMIT = 512
 
@@ -57,7 +57,26 @@ _meter = WorkMeter()
 
 
 def _d_hints(data):
-    return prefix_hints(data) if _HINT_ENABLED and isinstance(data, dict) else ()
+    if not _HINT_ENABLED or not isinstance(data, dict):
+        return ()
+    return prefix_hints(data) if _OPTIONS["AX_D_LONG_PREFIX"] else legacy_hints(data)
+
+
+@dataclass(frozen=True)
+class Charge:
+    prefill: float
+    decode: float
+    estimate: PromptWork | None
+
+
+def request_charge(data, wire_bytes, options, meter):
+    use_p = options["AX_P_TOKEN_WORK"]
+    use_d = options["AX_D_TOKEN_WORK"]
+    work = meter.measure(data) if use_p or use_d else None
+    # Compute once. Retries and cancellation must settle the original amounts.
+    prefill = calculate_prefill_score(work.tokens if use_p else wire_bytes / 4.0)
+    decode = calculate_decode_score(work.tokens if use_d else wire_bytes)
+    return Charge(prefill, decode, work)
 
 
 def _remember_d(entry, hints, now):
@@ -180,7 +199,7 @@ def next_req_id() -> str:
     return str(uuid.uuid4())
 
 
-def calculate_prefill_score(request_length: int) -> float:
+def calculate_prefill_score(request_length: float) -> float:
     return request_length * 0.0345 + 120.0745
 
 
@@ -230,8 +249,7 @@ class SharedProxyScheduler:
         self._ordinal = 0
         self.d_balance = None
         if _BALANCE == "1":
-            pages = os.getenv("AX_D_SOFT_PAGES", "auto")
-            self.d_balance = RankBalance(CAPACITY, None if pages == "auto" else int(pages))
+            self.d_balance = RankBalance(CAPACITY, _OPTIONS.soft_pages)
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -744,6 +762,7 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
 async def lifespan(_app: FastAPI):
     global runtime
     args = get_global_args()
+    report("proxy", phase="startup", pid=os.getpid())
     if args.workers > 1:
         scheduler = connect_shared_scheduler(args.port)
     else:
@@ -989,14 +1008,14 @@ def _handoff_warning(exc, params, prompt):
 async def assign_instances(
     api: str,
     req_data: Any,
-    work: PromptWork,
+    work: Charge,
     *,
     is_initial_request: bool,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
-    prefiller_score = calculate_prefill_score(work.tokens)
-    decoder_score = calculate_decode_score(work.tokens)
+    prefiller_score = work.prefill
+    decoder_score = work.decode
     request_id = next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
     previous = req_data.pop("kv_transfer_params", None)
@@ -1036,8 +1055,8 @@ async def assign_instances(
         except (ValueError, TypeError, AttributeError) as exc:
             _handoff_warning(exc, params, prompt)
             raise _UpstreamFailure("Missing or invalid prefill handoff") from exc
-        if is_initial_request:
-            _meter.observe(work, response_json, params)
+        if is_initial_request and work.estimate is not None:
+            _meter.observe(work.estimate, response_json, params)
         req_data["kv_transfer_params"] = params
         hints = _d_hints(req_data) if is_initial_request else ()
         # Only charge pages after validating the producer's export. The reservation
@@ -1087,7 +1106,7 @@ async def assign_instances(
 async def reassign_instances(
     api: str,
     req_data: Any,
-    work: PromptWork,
+    work: Charge,
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
@@ -1432,7 +1451,7 @@ async def handle_completions_impl(api: str, request: Request):
     data = req_data.copy()
     if "top_p" in data:
         data["top_p"] = max(data["top_p"], 2**-32)
-    work = _meter.measure(data)
+    work = request_charge(data, len(await request.body()), _OPTIONS, _meter)
     body = None
     try:
         info = await assign_instances(api, data, work, is_initial_request=True)

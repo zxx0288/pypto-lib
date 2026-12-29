@@ -18,8 +18,9 @@ export TMPDIR="$scratch"
 cd "$scratch"
 
 # The proxy is standalone. Validate imports before setting the graph ABI.
-AX_D_BALANCE=0 python3 -B "$here/validation/proxy_loopback.py"
-AX_D_BALANCE=1 AX_D_SOFT_PAGES=100 python3 -B "$here/validation/proxy_loopback.py"
+PD_PROFILE=baseline AX_D_BALANCE=0 python3 -B "$here/validation/proxy_loopback.py"
+PD_PROFILE=stable AX_D_BALANCE=0 python3 -B "$here/validation/proxy_loopback.py"
+PD_PROFILE=experimental AX_D_BALANCE=1 AX_D_SOFT_PAGES=100 python3 -B "$here/validation/proxy_loopback.py"
 (
     unset PYPTO_V41_DSPARK_K PYPTO_V41_DECODE_BATCH
     export PYTHONPATH="$here:$here/../../../models/deepseek_v4_1_flash_pd6${PYTHONPATH:+:$PYTHONPATH}"

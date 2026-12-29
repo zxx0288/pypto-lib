@@ -5,6 +5,71 @@ checks next to the [PD6 graph adapter](PD6.md). The `v41_pd` package is
 imported from this directory by the role launcher. Serving supplies the
 model runtime. Its wheel does not need vLLM or the integration package.
 
+## Reproducible experiment settings
+
+Use a fresh shell per role. Set switches before importing any adapter modules.
+[The registry](v41_pd/experiments.py) resolves each role once. Explicit
+environment values override the optional flat JSON file, then profile defaults.
+Use 0 or 1 for each switch. Keep the same file and overrides on all replicas
+of a role. Restart processes between arms to clear workload calibration,
+prefix history and reservations. Do not edit a file used by running workers.
+
+| PD_PROFILE | Starting point |
+| --- | --- |
+| baseline | All listed optimizations off, HTTP byte scoring, unchanged K5 graph and safety checks |
+| stable | Default behavior of the previous adapter, with token scoring and the original worker optimizations |
+| experimental | Stable plus decode page balancing, long prefix ties, receive window and both adaptive standby policies |
+| custom | All switches off until explicitly selected, intended for isolated combinations |
+
+Baseline still uses the PD6 integration, real K5, the existing static
+prefill placement and native KV validation. Stable names a default set and
+does not certify a performance gain. Experimental requires the pinned
+[decode scheduler patch](patches/vllm-decode-receive-window.patch).
+Keep the slot count consistent across the proxy and D processes.
+
+| Role | Control | Behavior |
+| --- | --- | --- |
+| Prefill | `AX_EP_PRIME`, `AX_QLI_PRIME` | Independent attention epilogue and QLI preloading, both on in stable |
+| Proxy | `AX_P_TOKEN_WORK`, `AX_D_TOKEN_WORK` | Estimate P and D load independently, both on in stable. Off uses the original wire bytes |
+| Proxy | `AX_D_PREFIX_TIE`, `AX_D_LONG_PREFIX` | Prefer matching prefixes on ties. Extended history requires prefix ties. With extension off the original hint bounds apply |
+| Proxy | `AX_D_BALANCE`, `AX_D_SOFT_PAGES` | Route by page pressure in place of D token scoring. Explicit D token scoring conflicts. Use auto or a positive fixed limit |
+| D | `PD_REUSE_PACKED`, `PD_BATCH_WINDOW`, `PD_COMPACT_HISTORY` | Reuse packed pages, batch the KV window, compact history updates. All on in stable |
+| D | `PD_ASYNC_TAIL`, `PD_EMPTY_POLL` | Defer eligible fixed-length tails and overlap empty polls, both on in stable |
+| D | `PD_RECEIVE_WINDOW` | Permit a standby transfer, off in stable. Also accepts the legacy environment name |
+| D | `PD_DYNAMIC_RESERVE`, `PD_DYNAMIC_RETRY` | Require the receive window. Off selects a 512-page margin or an eight-step retry delay independently |
+| D | `PD_FAST_IDS`, `PD_WINDOW_TIMES` | Optional C helper and timing probe. Off in all profiles unless explicitly enabled |
+| Proxy and D | `PYPTO_VLLM_DECODE_SLOTS` | Active slots per rank, 1 through 8, default 5 |
+
+With stable or experimental, enabling ties or standby also enables its child
+defaults unless explicitly overridden. Baseline and custom leave children off.
+The page threshold defaults to auto in stable and experimental and 19600 in
+baseline and custom. It has no effect when pressure balancing is disabled.
+
+For a single-variable standby comparison, prepare the patched D image and
+use the same file for both arms. Change only the retry override in a fresh
+shell. Preview does not allocate devices or start a server.
+
+```bash
+export PD_EXPERIMENT_FILE="$PWD/$adapter/experiment.example.json"
+python3 -B "$adapter/v41_pd/experiments.py" decode
+PD_DYNAMIC_RETRY=1 python3 -B "$adapter/v41_pd/experiments.py" decode
+```
+
+For the actual second arm, export `PD_DYNAMIC_RETRY=1` before sourcing the
+adapter. Unknown JSON keys, duplicates, invalid booleans and missing parent
+switches are rejected. Only the role being started is resolved. Preview each
+role before a new deployment.
+
+Startup emits one-line `V41_EXPERIMENT` JSON records to stderr with effective
+per-role flags, a configuration digest, the adapter source digest and Git
+HEAD when available. An exported tree can have a null Git revision.
+Worker records include verified image and scheduler digests and the vLLM
+and Ascend versions. Decode records include active slots and graph geometry.
+The scheduler reports standby capability separately. The graph manifest
+digest appears at `graph_loaded` after artifact verification. A true flag
+permits a path. Request-level hits still depend on runtime conditions.
+
+
 ## Environment
 
 Use separate processes for prefill, decode and the HTTP proxy. Start each
@@ -127,7 +192,7 @@ python3 "$adapter/pd_proxy.py" --host 127.0.0.1 --port 8000 \
 
 Send one prompt or conversation with model `deepseek-v41`, temperature
 from 0 through 1 and a positive `max_tokens` or `max_completion_tokens`.
-AgentX replay enables `AX_D_PREFIX_TIE=1` for equally loaded decoders.
+Set `AX_D_PREFIX_TIE=1` to enable prefix ties for equally loaded decoders.
 Leave it unset for 128K. Routing hints never authorize KV reuse.
 
 The proxy scores token IDs by length and estimates text and chat tokens

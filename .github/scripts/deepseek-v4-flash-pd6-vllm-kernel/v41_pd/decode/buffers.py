@@ -9,13 +9,13 @@
 """Fixed addresses, dynamic row -> slot mapping. Only live rows are published."""
 
 import json
-import os
 from dataclasses import replace
 from itertools import zip_longest
 from pathlib import Path
 
 import torch
 
+from ..experiments import settings
 from .binding import producers
 from .packed_prefix import FIELD, PackedHistory
 from .protocol import CAPACITY, VOCAB, WIDTH
@@ -107,7 +107,7 @@ class BatchState:
         )
         self.owners = [None] * CAPACITY
         self.packed = PackedHistory(CAPACITY)
-        self.reuse_packed = os.environ.get("PD_REUSE_PACKED", "1") == "1"
+        self.reuse_packed = settings("decode")["PD_REUSE_PACKED"]
         self.packed_stats = {}
         self._upload_failed = False
         self._binding = None

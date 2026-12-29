@@ -8,10 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """vLLM 0.27 scheduler contract. Load the Lib result validator only on decode completion."""
 
-import os
 import zlib
 from dataclasses import dataclass, replace
 
+from ..experiments import settings
 from ..config import CAPACITY, VOCAB, WIDTH, sampling_error
 
 _PRIVATE_LAYOUT = (
@@ -39,7 +39,7 @@ def check_sample(params):
 
 
 _check_prompt = None
-if os.getenv("PD_FAST_IDS") == "1":
+if settings("decode")["PD_FAST_IDS"]:
     from pypto_v41_prompt_ids import checked as _check_prompt
 
 

@@ -156,3 +156,22 @@ class Budget(unittest.TestCase):
             t.req_to_blocks.pop(0)
             self.assertEqual(run()["reserved_blocks"], 13 + 2 * n)
             self.assertEqual(events[-1][1]["spare"], 0)
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+def test_independent_standby_policies(reserve, retry):
+    req, scheduler, _, _, pool, _ = make(5)
+    window = ReceiveWindow(scheduler, dynamic_reserve=reserve, dynamic_retry=retry)
+    assert window.standby_reserve(50, 5) == (10 if reserve else 512)
+    for delay in (1, 2, 4, 8, 16, 21):
+        window.declined(req)
+        assert window.retry[3] == (delay if retry else 8)
+        assert not window(req, 5)
+        scheduler.current_step = window.retry[2]
+        assert window(req, 5)
+    window.declined(req)
+    pool.free += 1
+    assert window(req, 5)
+    window.declined(req)
+    assert window(req, 4)

@@ -21,7 +21,7 @@ def run_shell(tmp_path, script, **settings):
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("PYPTO_", "PD_", "DSPARK_")) and k != "PYTHONPATH"
+        if not k.startswith(("PYPTO_", "PD_", "DSPARK_", "AX_")) and k != "PYTHONPATH"
     }
     return subprocess.run(
         ["bash", "-euc", script, "bash", str(ADAPTER)],
@@ -84,3 +84,51 @@ def test_active_capacity(tmp_path, slots):
         assert result.returncode == 0 and result.stdout.strip() == slots + "/10"
     else:
         assert result.returncode == 2
+
+
+def test_role_keeps_overrides(tmp_path):
+    result = run_shell(
+        tmp_path,
+        """
+source "$1" decode
+python3 -B - <<'PY'
+from v41_pd.experiments import settings
+o = settings("decode")
+assert not o["PD_REUSE_PACKED"] and not o["PD_ASYNC_TAIL"]
+assert o["PD_EMPTY_POLL"] and o.slots == 4
+PY
+""",
+        PD_REUSE_PACKED="0",
+        PD_ASYNC_TAIL="0",
+        PYPTO_VLLM_DECODE_SLOTS="4",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_role_reads_json_and_rejects_missing_parent(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"PD_PROFILE":"custom","PYPTO_VLLM_DECODE_SLOTS":6,"PD_DYNAMIC_RETRY":1}')
+    result = run_shell(tmp_path, 'source "$1" decode', PD_EXPERIMENT_FILE=str(path))
+    assert result.returncode == 2 and "requires PD_RECEIVE_WINDOW" in result.stderr
+    result = run_shell(
+        tmp_path,
+        'source "$1" decode && echo "$PYPTO_VLLM_DECODE_SLOTS"',
+        PD_EXPERIMENT_FILE=str(path),
+        PD_RECEIVE_WINDOW="1",
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "6"
+
+
+def test_profile_is_pinned_before_spawn(tmp_path):
+    path = tmp_path / "experiment.json"
+    path.write_text('{"PD_PROFILE":"baseline"}')
+    result = run_shell(
+        tmp_path,
+        """
+source "$1" decode
+echo '{}' > "$PD_EXPERIMENT_FILE"
+python3 -B -c 'from v41_pd.experiments import settings; settings("decode")'
+""",
+        PD_EXPERIMENT_FILE=str(path),
+    )
+    assert result.returncode != 0 and "Experiment file changed" in result.stderr

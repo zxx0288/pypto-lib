@@ -13,11 +13,12 @@ import json
 import pytest
 
 import pd_proxy as proxy
+from v41_pd.experiments import resolve
 
 
 def test_reservations(monkeypatch):
     monkeypatch.setattr(proxy, "_BALANCE", "1")
-    monkeypatch.setenv("AX_D_SOFT_PAGES", "10")
+    monkeypatch.setattr(proxy, "_OPTIONS", resolve("proxy", {"AX_D_BALANCE": "1", "AX_D_SOFT_PAGES": "10"}))
     sched = proxy.SharedProxyScheduler([], [("localhost", 1), ("localhost", 2)])
     first = sched.pick_decoder(5)
     second = sched.pick_decoder(7)
@@ -56,6 +57,7 @@ def test_normalized_work():
 
 def test_long_history(monkeypatch):
     monkeypatch.setattr(proxy, "_HINT_ENABLED", True)
+    monkeypatch.setattr(proxy, "_OPTIONS", resolve("proxy", {"AX_D_PREFIX_TIE": "1"}))
     messages = [{"role": "user", "content": "same"}] * 6
 
     def hints(text):
@@ -72,7 +74,7 @@ def test_long_history(monkeypatch):
 def test_automatic_pressure(monkeypatch, slots):
     monkeypatch.setattr(proxy, "_BALANCE", "1")
     monkeypatch.setattr(proxy, "CAPACITY", slots)
-    monkeypatch.delenv("AX_D_SOFT_PAGES", raising=False)
+    monkeypatch.setattr(proxy, "_OPTIONS", resolve("proxy", {"AX_D_BALANCE": "1"}))
     sched = proxy.SharedProxyScheduler([], [("localhost", 1)])
     items = [sched.pick_decoder(100) for _ in range(slots + 1)]
     assert not items[-2]["pressure"][3]

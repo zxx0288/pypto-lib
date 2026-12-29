@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Schedule consumer requests with confirmed, versioned prefix reuse."""
 
-import os
 import time
 from collections import OrderedDict
 from copy import copy
@@ -17,7 +16,7 @@ from hashlib import sha256
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.request import Request
 
-from ..config import receive_window_enabled
+from ..experiments import report, settings
 from .admission_guard import install_request_check
 from .packed_prefix import FIELD, PageVersions, describe
 from .prefix_policy import ReceivedPrefix
@@ -28,15 +27,21 @@ class PrefixScheduler(AsyncScheduler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.received = ReceivedPrefix(self)
-        if receive_window_enabled():
+        options = settings("decode")
+        if options["PD_RECEIVE_WINDOW"]:
             from .decode_budget import install
             from .receive_window import ReceiveWindow
 
             if not hasattr(AsyncScheduler, "_pd_receive_window"):
                 raise RuntimeError("Missing D receive-only scheduler patch")
-            self._pd_receive_window = ReceiveWindow(self)
+            self._pd_receive_window = ReceiveWindow(
+                self, dynamic_reserve=options["PD_DYNAMIC_RESERVE"], dynamic_retry=options["PD_DYNAMIC_RETRY"]
+            )
             install(self, self.received)
-        self._versions = PageVersions() if os.environ.get("PD_REUSE_PACKED", "1") == "1" else None
+        self._versions = PageVersions() if options["PD_REUSE_PACKED"] else None
+        window = getattr(self, "_pd_receive_window", None)
+        report("decode", phase="scheduler", rank=self.received.rank,
+               standby_capable=window is not None and window.can_stage)
         install_request_check(Request)
         self._failures = ()
         self._closed_receives = OrderedDict()

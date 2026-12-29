@@ -15,6 +15,7 @@ import os
 import time
 from pathlib import Path
 
+from ..experiments import settings
 from ..base_worker import BaseWorker, audit, tag
 from . import warmup
 
@@ -86,8 +87,10 @@ class WarmPrefillWorker(PrefillWorker):
         device = torch.device(self.device)
         if device.index is None:
             device = torch.device("npu", torch.npu.current_device())
-        if os.environ.get("AX_EP_PRIME") == "1":
+        options = settings("prefill")
+        if options["AX_QLI_PRIME"]:
             warmup.prime_qli(self._ep_rank, audit)
+        if options["AX_EP_PRIME"]:
             stats = warmup.prime_epilogue(device)
             audit("ep_preload", rank=self._ep_rank, device=str(device), **stats)
         return result

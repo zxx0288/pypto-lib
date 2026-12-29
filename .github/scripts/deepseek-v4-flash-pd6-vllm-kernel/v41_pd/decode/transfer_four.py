@@ -8,12 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Bridge native local pages into owned DSpark pools on the current device stream."""
 
-import os
 from functools import lru_cache
 
 import torch
 from v41_kv import _source_view, pack_rows
 
+from ..experiments import settings
 from .binding import sources_for_read
 from .device_pack import encode_compressed, repair_compressed
 
@@ -48,7 +48,7 @@ def _repair_window(raw, packed, flags):
     return packed
 
 
-_batch_window = os.getenv("PD_BATCH_WINDOW") == "1"
+_batch_window = settings("decode")["PD_BATCH_WINDOW"]
 
 
 def _read_window(item, first, count, start, length):

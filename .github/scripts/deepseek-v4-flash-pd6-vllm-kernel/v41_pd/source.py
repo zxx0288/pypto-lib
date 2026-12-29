@@ -107,7 +107,8 @@ def verify(decode):
         if path and not Path(path).resolve().is_relative_to(root):
             raise RuntimeError(f"Unexpected module source: {name} {path}")
     return dict(
-        reference_commit=PIN, plugin_root=str(plugin), vllm=version, tree_sha256=digest, binding=binding.name
+        reference_commit=PIN, plugin_root=str(plugin), vllm=version, tree_sha256=digest, binding=binding.name,
+        ascend=expected["ascend"], scheduler_sha256=expected["core"]["v1/core/sched/scheduler.py"],
     )
 
 

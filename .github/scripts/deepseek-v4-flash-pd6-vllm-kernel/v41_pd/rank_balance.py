@@ -76,6 +76,64 @@ class WorkMeter:
         self.ratios[work.family].append(min(1.0, n / work.units))
 
 
+def legacy_hints(data):
+    model, salt = data.get("model", ""), data.get("cache_salt", "")
+    if not isinstance(model, str) or not isinstance(salt, str) or len(model) + len(salt) > 1024:
+        return ()
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(json.dumps([model, salt]).encode())
+    keys = []
+    prompt = data.get("prompt")
+    if isinstance(prompt, list):
+        # Bound work even for 1M tokens. Nested prompts and invalid IDs use
+        # the original policy. Native vLLM checks the full chained hashes.
+        digest.update(b"tokens")
+        start = 0
+        for end in (128, 512, 2048, 8192):
+            if end > len(prompt) - 2:
+                break
+            try:
+                digest.update(array("I", prompt[start:end]).tobytes())
+            except (ValueError, OverflowError, TypeError):
+                return ()
+            keys.append(digest.digest())
+            start = end
+    elif isinstance(prompt, str):
+        digest.update(b"text")
+        start = 0
+        for end in (512, 2048, 8192):
+            if end > len(prompt):
+                break
+            digest.update(prompt[start:end].encode(errors="replace"))
+            keys.append(digest.digest())
+            start = end
+    elif isinstance(data.get("messages"), list):
+        digest.update(b"chat")
+        # Hash complete turns only. Drop oversized or ambiguous hints rather
+        # than conflating histories with the same first chunk of text.
+        remaining = 65536
+        for msg in data["messages"][:6]:
+            if not isinstance(msg, dict) or msg.get("role") not in ("user", "system", "assistant"):
+                break
+            text = msg.get("content")
+            if isinstance(text, list):
+                if len(text) > 256 or not all(
+                    isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+                    for p in text
+                ):
+                    return ()
+                if sum(len(p["text"]) for p in text) > remaining:
+                    return ()
+                text = "".join(p["text"] for p in text)
+            if not isinstance(text, str) or len(text) > remaining:
+                return ()
+            remaining -= len(text)
+            digest.update(json.dumps([msg["role"], text], ensure_ascii=True).encode())
+            if msg["role"] == "user" and text:
+                keys.append(digest.digest())
+    return tuple(keys)
+
+
 def prefix_hints(data):
     """Bounded placement sketches only. No role in block or request identity."""
     model, salt = data.get("model", ""), data.get("cache_salt", "")

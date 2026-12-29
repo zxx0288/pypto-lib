@@ -10,6 +10,8 @@
 
 import os
 
+from .experiments import active_slots, resolve
+
 
 def validate_slots(value):
     if type(value) is not int or not 1 <= value <= 8:
@@ -18,16 +20,10 @@ def validate_slots(value):
 
 
 def receive_window_enabled():
-    legacy = os.getenv("PD_D5_RECEIVE_WINDOW")
-    flag = os.getenv("PD_RECEIVE_WINDOW", legacy if legacy is not None else "0")
-    if legacy is not None and legacy != flag:
-        raise ValueError("Conflicting receive window flags")
-    if flag not in ("0", "1"):
-        raise ValueError("PD_RECEIVE_WINDOW must be 0 or 1")
-    return flag == "1"
+    return resolve("decode")["PD_RECEIVE_WINDOW"]
 
 
-CAPACITY = validate_slots(int(os.environ.get("PYPTO_VLLM_DECODE_SLOTS", "5")))
+CAPACITY = active_slots()
 WIDTH, VOCAB = 6, 129280
 
 

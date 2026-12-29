@@ -18,7 +18,9 @@ class ReceiveWindow:
     owned by vLLM. Only the fresh FCFS head can consume the extra credit.
     """
 
-    def __init__(self, scheduler):
+    def __init__(self, scheduler, *, dynamic_reserve=True, dynamic_retry=True):
+        self.dynamic_reserve = dynamic_reserve
+        self.dynamic_retry = dynamic_retry
         self.slots = validate_slots(scheduler.max_num_running_reqs)
         if (
             scheduler.policy.name != "FCFS"
@@ -44,6 +46,8 @@ class ReceiveWindow:
         # A live owner must retain at least one page of headroom.
         if not self.can_stage:
             return self.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() + 1
+        if not self.dynamic_reserve:
+            return 512
         typical = (prompt_pages + owners - 1) // owners
         share = (self.capacity - 1) // (self.slots + 1)
         return max(owners, min(typical, share))
@@ -101,8 +105,8 @@ class ReceiveWindow:
         s = self.scheduler
         # Back off only repeated refusals on the same head. The next
         # opening or returned page bypasses this delay, even at full load.
-        delay = 1
-        if self.retry is not None and self.retry[0] == req.request_id:
+        delay = 1 if self.dynamic_retry else 8
+        if self.dynamic_retry and self.retry is not None and self.retry[0] == req.request_id:
             delay = min(self.retry[3] * 2, max(1, self.page // WIDTH))
         self.retry = (
             req.request_id,

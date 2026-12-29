@@ -12,12 +12,12 @@ This adapter expects scheduler-owned full pages. A worker never updates allocato
 refcounts. The CPU integration harness replays the scheduler's deferred-free fence.
 """
 
-import os
 from dataclasses import dataclass
 from threading import Lock
 
 import torch
 
+from ..experiments import settings
 from .binding import cache_planes, raw_pages
 from .route_tables import RoutePlanner
 
@@ -73,7 +73,7 @@ class TableUpload:
         self.stream = None
         self.host = {}
         self.arrays = {}
-        self.compact_history = os.environ.get("PD_COMPACT_HISTORY", "1") == "1"
+        self.compact_history = settings("decode")["PD_COMPACT_HISTORY"]
         device = values["target_c1a_table"].device
         if device.type == "npu":
             self.stream = torch.npu.current_stream(device)
